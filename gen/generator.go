@@ -347,7 +347,7 @@ import (
 	swaggerMcp "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang"
 )
 
-var generatedTools = []swaggerMcp.ToolSpec{
+var GeneratedTools = []swaggerMcp.ToolSpec{
 {{- range .}}
 	{
 		Name:   {{.Name | q}},

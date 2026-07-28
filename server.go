@@ -9,15 +9,23 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// NewServer 构建 MCP server 并注册全部 tool。鉴权不在 server 层做——由 HTTPHandler
-// 用 requireToken middleware 套在 StreamableHTTPHandler 外层实现(一刀切要求 Bearer token)。
+// NewServer 构建注册了全部 ToolsSpec 的 MCP server(供「不过滤」路径与测试使用)。
+// 鉴权不在 server 层做——由 HTTPHandler 用 requireToken middleware 套在 StreamableHTTPHandler
+// 外层实现(一刀切要求 Bearer token)。
 func NewServer(config *Config) *mcpsdk.Server {
+	return newServerWithTools(config, config.ToolsSpec)
+}
+
+// newServerWithTools 构建一个注册了指定工具子集的 server。
+// HTTPHandler 的 getServer 回调按 token 过滤出可见子集后调用本函数,
+// 为每个新 session 构建独立的 server(注册集由参数决定)。
+func newServerWithTools(config *Config, specs []ToolSpec) *mcpsdk.Server {
 	s := mcpsdk.NewServer(&mcpsdk.Implementation{
 		Name:    config.Name,
 		Version: config.Version,
 	}, nil)
 
-	registerGeneratedTools(s, config.BackendURL, config.ToolsSpec)
+	registerGeneratedTools(s, config.BackendURL, specs)
 
 	return s
 }

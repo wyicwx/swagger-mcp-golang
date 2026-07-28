@@ -2,58 +2,55 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
-	"github.com/zhangpanda/gomcp"
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// TestRegisterGeneratedTools 验证生成器产出的 tool 被正确注册到 server(通过 tools/list 反射)。
-// 使用裸 gomcp.New(不挂 BearerAuth),使 tools/list 免认证直达,无需 mcptest 依赖。
+// fixtureTools 是一组最小 ToolSpec,覆盖 query 参数与 path 参数。
+func fixtureTools() []ToolSpec {
+	return []ToolSpec{
+		{Name: "products_list", Method: "GET", Path: "/api/v1/products", Desc: "查询商品列表",
+			Params: []ParamSpec{{Name: "page", In: "query", Type: "integer", Desc: "页码"}}},
+		{Name: "products_get", Method: "GET", Path: "/api/v1/products/{id}", Desc: "商品详情",
+			Params: []ParamSpec{{Name: "id", In: "path", Type: "integer", Required: true}}},
+	}
+}
+
+// TestRegisterGeneratedTools 验证 tool 被正确注册(通过 in-memory client 的 tools/list 反射)。
 func TestRegisterGeneratedTools(t *testing.T) {
-	s := gomcp.New("test", "1.0")
-	registerGeneratedTools(s)
+	ctx := context.Background()
+	s := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "test", Version: "1.0"}, nil)
+	registerGeneratedTools(s, "http://example.test", fixtureTools())
 
-	resp := s.HandleRaw(context.Background(), json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
-
-	var env struct {
-		Result struct {
-			Tools []struct {
-				Name        string `json:"name"`
-				Description string `json:"description"`
-			} `json:"tools"`
-		} `json:"result"`
+	cTransport, sTransport := mcpsdk.NewInMemoryTransports()
+	ss, err := s.Connect(ctx, sTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
 	}
-	if err := json.Unmarshal(resp, &env); err != nil {
-		t.Fatalf("unmarshal tools/list response: %v\nraw: %s", err, resp)
-	}
+	defer ss.Close()
 
-	names := make(map[string]bool, len(env.Result.Tools))
-	for _, tool := range env.Result.Tools {
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test-client"}, nil)
+	cs, err := client.Connect(ctx, cTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer cs.Close()
+
+	res, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	names := make(map[string]bool, len(res.Tools))
+	for _, tool := range res.Tools {
 		names[tool.Name] = true
 		if tool.Description == "" {
 			t.Errorf("tool %q missing description", tool.Name)
 		}
 	}
-
-	if len(names) == 0 {
-		t.Fatal("no tools registered; generatedTools 表为空?")
-	}
-	for _, want := range []string{"erp_products_list", "erp_products_get", "erp_products_categories_list"} {
+	for _, want := range []string{"products_list", "products_get"} {
 		if !names[want] {
 			t.Errorf("tool %q not registered; registered: %v", want, names)
 		}
-	}
-}
-
-// TestServerBuilds 验证生产用 Server() 单例能成功构建(newServer 不 panic)。
-func TestServerBuilds(t *testing.T) {
-	s := Server()
-	if s == nil {
-		t.Fatal("Server() returned nil")
-	}
-	// 再次调用应返回同一实例(sync.Once 单例)。
-	if Server() != s {
-		t.Error("Server() returned different instance on second call")
 	}
 }

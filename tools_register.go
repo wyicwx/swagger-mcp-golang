@@ -4,11 +4,13 @@
 package mcp
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
 
-	"github.com/zhangpanda/gomcp"
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // ToolSpec 描述单个对外 MCP tool 的声明:HTTP 方法/路径/参数,由生成器据 swagger 产出。
@@ -29,40 +31,55 @@ type ParamSpec struct {
 	Required bool
 }
 
-// registerGeneratedTools 遍历 generatedTools(由 gen-mcp-tools 生成),用 RegisterToolRaw
-// 注册;handler 统一透传到 /api/v1/*,鉴权由后端 APIKeyAuth + casbin 承担。
-func registerGeneratedTools(s *gomcp.Server, generatedTools []ToolSpec) {
+// registerGeneratedTools 遍历 generatedTools(由 gen-mcp-tools 生成),注册到 server;
+// handler 统一透传到 /api/v1/*,鉴权由后端 APIKeyAuth + casbin 承担。
+func registerGeneratedTools(s *mcpsdk.Server, baseURL string, generatedTools []ToolSpec) {
 	for _, ts := range generatedTools {
-		s.RegisterToolRaw(ts.Name, ts.Desc, ts.inputSchema(), ts.handler())
+		s.AddTool(&mcpsdk.Tool{
+			Name:        ts.Name,
+			Description: ts.Desc,
+			InputSchema: ts.inputSchema(),
+		}, ts.handler(baseURL))
 	}
 }
 
-// inputSchema 把 Params 转为 gomcp 的输入 JSONSchema(object + required)。
-func (ts ToolSpec) inputSchema() gomcp.JSONSchema {
-	props := make(map[string]gomcp.JSONSchema, len(ts.Params))
+// toolInputSchema 是 tool 输入的 JSON Schema。用本地类型而非 google/jsonschema-go 的
+// *Schema:go-sdk 的 AddTool 仅要求 InputSchema(any)序列化后顶层 type=="object",本地类型足够。
+type toolInputSchema struct {
+	Type       string                   `json:"type"`
+	Properties map[string]toolInputProp `json:"properties,omitempty"`
+	Required   []string                 `json:"required,omitempty"`
+}
+
+type toolInputProp struct {
+	Type        string `json:"type"`
+	Description string `json:"description,omitempty"`
+}
+
+// inputSchema 把 Params 转为输入 JSON Schema(object + required)。
+func (ts ToolSpec) inputSchema() toolInputSchema {
+	props := make(map[string]toolInputProp, len(ts.Params))
 	var required []string
 	for _, p := range ts.Params {
-		props[p.Name] = gomcp.JSONSchema{
-			Type:        p.Type,
-			Description: p.Desc,
-		}
+		props[p.Name] = toolInputProp{Type: p.Type, Description: p.Desc}
 		if p.Required {
 			required = append(required, p.Name)
 		}
 	}
-	return gomcp.JSONSchema{
-		Type:       "object",
-		Properties: props,
-		Required:   required,
-	}
+	return toolInputSchema{Type: "object", Properties: props, Required: required}
 }
 
-// handler 返回通用透传 handler:从 ctx.Args() 取参 → 填 path 占位 / 拼 query / 聚 body,
-// 委托 [callBackend] 回环 /api/v1/*。无 body 参数时传 untyped nil,避免 [forward] 把持有
-// map 类型的 nil interface 误判为非 nil 而发送空请求体。
-func (ts ToolSpec) handler() gomcp.HandlerFunc {
-	return func(ctx *gomcp.Context) (*gomcp.CallToolResult, error) {
-		args := ctx.Args()
+// handler 返回通用透传 handler:闭包捕获 baseURL,从 Arguments 取参 → 填 path 占位 / 拼
+// query / 聚 body,委托 callBackend 回环 /api/v1/*。无 body 参数时传 untyped nil,避免
+// forward 把持有 map 类型的 nil interface 误判为非 nil 而发送空请求体。
+func (ts ToolSpec) handler(baseURL string) mcpsdk.ToolHandler {
+	return func(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
+		var args map[string]any
+		if req.Params != nil && len(req.Params.Arguments) > 0 {
+			if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
+				return errorResult("参数解析失败: " + err.Error()), nil
+			}
+		}
 		path := ts.Path
 		q := url.Values{}
 		body := make(map[string]any)
@@ -80,10 +97,11 @@ func (ts ToolSpec) handler() gomcp.HandlerFunc {
 				body[p.Name] = v
 			}
 		}
+
 		var bodyArg any
 		if len(body) > 0 {
 			bodyArg = body
 		}
-		return callBackend(ctx, ts.Method, path, q.Encode(), bodyArg)
+		return callBackend(ctx, baseURL, ts.Method, path, q.Encode(), bodyArg)
 	}
 }

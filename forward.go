@@ -63,6 +63,9 @@ func forward(ctx context.Context, token, baseURL, method, path, rawQuery string,
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if ip := ClientIPFromContext(ctx); ip != "" {
+		req.Header.Set("X-Real-IP", ip) // 透传挂载层注入的客户端 IP,供后端审计/风控
+	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {

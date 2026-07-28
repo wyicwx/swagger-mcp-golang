@@ -98,6 +98,43 @@ func TestForward_PostBody(t *testing.T) {
 	}
 }
 
+// TestForward_ForwardsClientIP 验证 context 中的客户端 IP 作为 X-Real-IP 透传给后端。
+func TestForward_ForwardsClientIP(t *testing.T) {
+	var gotIP string
+	srv := withBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		gotIP = r.Header.Get("X-Real-IP")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"ok": true}})
+	})
+
+	ctx := WithClientIP(context.Background(), "203.0.113.9")
+	res, err := forward(ctx, "sk_live_test", srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected success, got error: %s", textOf(res))
+	}
+	if gotIP != "203.0.113.9" {
+		t.Errorf("X-Real-IP = %q, want %q", gotIP, "203.0.113.9")
+	}
+}
+
+// TestForward_NoClientIPHeaderWhenAbsent 验证 context 无客户端 IP 时不设 X-Real-IP(避免空值)。
+func TestForward_NoClientIPHeaderWhenAbsent(t *testing.T) {
+	var gotIP string
+	srv := withBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		gotIP = r.Header.Get("X-Real-IP")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
+	})
+
+	if _, err := forward(context.Background(), "sk_live_test", srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotIP != "" {
+		t.Errorf("X-Real-IP = %q, want empty when no IP in context", gotIP)
+	}
+}
+
 // textOf 提取 CallToolResult 第一个文本内容块,便于断言。
 func textOf(res *mcpsdk.CallToolResult) string {
 	if res == nil || len(res.Content) == 0 {

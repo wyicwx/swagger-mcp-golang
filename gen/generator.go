@@ -21,11 +21,13 @@ import (
 
 // toolDef 是生成器内部的 tool 描述,渲染成 mcp 包的 toolSpec 字面量。
 type toolDef struct {
-	Name   string
-	Method string
-	Path   string
-	Desc   string
-	Params []paramDef
+	Name     string
+	Method   string
+	Path     string
+	Desc     string
+	Resource string // casbin obj;"" 表示公开 tool
+	Action   string // casbin act(r/u/d/o);Resource=="" 时忽略
+	Params   []paramDef
 }
 
 // paramDef 描述单个参数,渲染成 mcp.paramSpec 字面量。
@@ -37,9 +39,27 @@ type paramDef struct {
 	Required bool
 }
 
+// PermSpec 描述一条路由所需的 casbin 权限,由调用方(主项目声明式权限表)提供。
+// 生成器据 method+path 查 PermLookup 命中后,把 Resource/Action 填入 ToolSpec。
+type PermSpec struct {
+	Method   string
+	Path     string // gin 风格相对路径,与声明式表一致:/users/:id
+	Resource string // "" 表示公开路由(登录即可用,无 RBAC)
+	Action   string
+}
+
+// PermLookup 由调用方实现:给定 method 与 gin 风格 path,返回该路由所需权限。
+// ok=false 表示该路由未在权限表中声明(生成器据此报错,强制穷举,防漏配)。
+// 传入 nil 或未传时,生成器跳过权限填充(向后兼容老调用方)。库不关心来源,避免 import 业务包。
+type PermLookup func(method, path string) (PermSpec, bool)
+
 // Run 解析 swaggerPath 的 Swagger 2.0 文档,生成 MCP tool 声明到 outPath。
 // 路径前缀 /web/* 映射到 /api/v1/*(MCP 透传走 API 路由),tool 名据 path+method 启发式推导。
-func Run(swaggerPath, outPath, prefix, replacePrefix string) error {
+// Run 解析 swaggerPath 的 Swagger 2.0 文档,生成 MCP tool 声明到 outPath。
+// 路径前缀 /web/* 映射到 /api/v1/*(MCP 透传走 API 路由),tool 名据 path+method 启发式推导。
+// lookups 为可选的权限查表器:传入后,每条路由必须命中(命中且 Resource="" 视为公开),
+// 未命中则报错列出未声明路径,强制权限表与 swagger 路由保持一致;不传则不填充权限(向后兼容)。
+func Run(swaggerPath, outPath, prefix, replacePrefix string, lookups ...PermLookup) error {
 	data, err := os.ReadFile(swaggerPath) //nolint:gosec // 路径来自命令行 flag,非外部可控输入
 	if err != nil {
 		return errors.Wrap(err, "读取 swagger 文档失败")
@@ -53,7 +73,7 @@ func Run(swaggerPath, outPath, prefix, replacePrefix string) error {
 		return errors.Wrap(err, "展开 $ref 失败")
 	}
 
-	defs, err := buildToolDefs(&doc, prefix, replacePrefix)
+	defs, err := buildToolDefs(&doc, prefix, replacePrefix, lookups)
 	if err != nil {
 		return err
 	}
@@ -78,8 +98,9 @@ func Run(swaggerPath, outPath, prefix, replacePrefix string) error {
 }
 
 // buildToolDefs 遍历 paths × methods,产出按 (path, method 固定顺序) 排序的 tool 列表,
-// 并对重名 panic 保证全局唯一。
-func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string) ([]toolDef, error) {
+// 并对重名 panic 保证全局唯一。lookups 非空时,逐条路由查表填权限;未命中者收集到 missing,
+// 全部遍历完后若 missing 非空则报错(强制权限表穷举 swagger 全部路由)。
+func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string, lookups []PermLookup) ([]toolDef, error) {
 	if doc.Paths == nil {
 		return nil, errors.New("swagger 文档缺少 paths")
 	}
@@ -89,8 +110,14 @@ func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string) ([]too
 	}
 	sort.Strings(paths)
 
+	var lookup PermLookup
+	if len(lookups) > 0 {
+		lookup = lookups[0]
+	}
+
 	seen := make(map[string]bool)
 	var defs []toolDef
+	var missing []string
 	for _, origPath := range paths {
 		item := doc.Paths.Paths[origPath]
 		apiPath := mapPath(origPath, urlPrefix, replaceUrlPrefix)
@@ -98,13 +125,26 @@ func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string) ([]too
 			if op.operation == nil {
 				continue
 			}
-			td := buildToolDef(apiPath, op.method, op.operation)
+			resource, action := "", ""
+			if lookup != nil {
+				key := permKey(apiPath, replaceUrlPrefix)
+				p, ok := lookup(op.method, key)
+				if !ok {
+					missing = append(missing, op.method+" "+key)
+				} else {
+					resource, action = p.Resource, p.Action
+				}
+			}
+			td := buildToolDef(apiPath, op.method, op.operation, resource, action)
 			if seen[td.Name] {
 				return nil, errors.Newf("重复的 tool 名 %q(path=%s method=%s),命名规则需调整", td.Name, origPath, op.method)
 			}
 			seen[td.Name] = true
 			defs = append(defs, td)
 		}
+	}
+	if len(missing) > 0 {
+		return nil, errors.Newf("以下路由未声明权限(请在声明式权限表补全,或显式标为公开): %s", strings.Join(missing, ", "))
 	}
 	return defs, nil
 }
@@ -125,13 +165,16 @@ func orderedOperations(item spec.PathItem) []opPair {
 	}
 }
 
-// buildToolDef 由单个 operation 构建 toolDef,展开 path/query/body 参数。
-func buildToolDef(apiPath, method string, op *spec.Operation) toolDef {
+// buildToolDef 由单个 operation 构建 toolDef,展开 path/query/body 参数;resource/action 由
+// 外层查表传入(空值=公开或未启用权限填充)。
+func buildToolDef(apiPath, method string, op *spec.Operation, resource, action string) toolDef {
 	td := toolDef{
-		Name:   toolName(apiPath, method),
-		Method: method,
-		Path:   apiPath,
-		Desc:   opDesc(op),
+		Name:     toolName(apiPath, method),
+		Method:   method,
+		Path:     apiPath,
+		Desc:     opDesc(op),
+		Resource: resource,
+		Action:   action,
 	}
 	for _, p := range op.Parameters {
 		if p.In == "body" {
@@ -255,6 +298,15 @@ func mapPath(p, urlPrefix, replaceUrlPrefix string) string {
 	return strings.Replace(p, urlPrefix+"/", replaceUrlPrefix+"/", 1)
 }
 
+// permKey 把映射后的 apiPath(/api/v1/products/{id})归一化为声明式权限表的 gin 风格 key
+// (/products/:id):剥 replacePrefix 前缀,再把 swagger 的 {name} 占位转为 gin 的 :name。
+func permKey(apiPath, apiPrefix string) string {
+	rel := strings.TrimPrefix(apiPath, strings.TrimSuffix(apiPrefix, "/"))
+	rel = strings.ReplaceAll(rel, "{", ":")
+	rel = strings.ReplaceAll(rel, "}", "")
+	return rel
+}
+
 // opDesc 合并 operation 的 summary 与 description。
 func opDesc(op *spec.Operation) string {
 	var parts []string
@@ -350,10 +402,12 @@ import (
 var GeneratedTools = []swaggerMcp.ToolSpec{
 {{- range .}}
 	{
-		Name:   {{.Name | q}},
-		Method: {{.Method | q}},
-		Path:   {{.Path | q}},
-		Desc:   {{.Desc | q}},
+		Name:     {{.Name | q}},
+		Method:   {{.Method | q}},
+		Path:     {{.Path | q}},
+		Desc:     {{.Desc | q}},
+		Resource: {{.Resource | q}},
+		Action:   {{.Action | q}},
 		{{- if .Params}}
 		Params: []swaggerMcp.ParamSpec{
 			{{- range .Params}}

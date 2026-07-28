@@ -14,12 +14,16 @@ import (
 )
 
 // ToolSpec 描述单个对外 MCP tool 的声明:HTTP 方法/路径/参数,由生成器据 swagger 产出。
+// Resource/Action 是该 tool 透传到后端 /api/v1/* 时所需的 casbin 权限,由声明式权限表填入,
+// 供 ToolFilter 按当前用户权限裁剪可见性;"" 表示公开 tool(ToolFilter 直接放行)。
 type ToolSpec struct {
-	Name   string
-	Method string
-	Path   string // 已映射到 /api/v1/*,path 参数以 {name} 占位
-	Desc   string
-	Params []ParamSpec
+	Name     string
+	Method   string
+	Path     string // 已映射到 /api/v1/*,path 参数以 {name} 占位
+	Desc     string
+	Resource string // casbin obj;"" 表示公开 tool
+	Action   string // casbin act(r/u/d/o);Resource=="" 时忽略
+	Params   []ParamSpec
 }
 
 // ParamSpec 描述 tool 的单个参数。

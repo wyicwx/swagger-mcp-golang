@@ -31,6 +31,19 @@ type ParamSpec struct {
 	Required bool
 }
 
+// visibleTools 应用 ToolFilter,返回最终要注册到 server 的工具集。
+// f 为 nil 或返回 nil 时原样返回 all(全量,向后兼容);返回空切片则全部不可见。
+// 抽成纯函数(不依赖 mcpsdk.Server)便于独立测试。
+func visibleTools(ctx context.Context, f ToolFilter, token string, all []ToolSpec) []ToolSpec {
+	if f == nil {
+		return all
+	}
+	if got := f(ctx, token, all); got != nil {
+		return got
+	}
+	return all
+}
+
 // registerGeneratedTools 遍历 generatedTools(由 gen-mcp-tools 生成),注册到 server;
 // handler 统一透传到 /api/v1/*,鉴权由后端 APIKeyAuth + casbin 承担。
 func registerGeneratedTools(s *mcpsdk.Server, baseURL string, generatedTools []ToolSpec) {

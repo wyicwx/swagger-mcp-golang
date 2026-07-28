@@ -32,10 +32,17 @@ func newServerWithTools(config *Config, specs []ToolSpec) *mcpsdk.Server {
 
 // HTTPHandler 返回套好一刀切鉴权的 MCP HTTP handler(Streamable HTTP),供 http 层挂载到 /mcp。
 // handler 同时覆盖 POST(工具调用)、GET(SSE 广播流)、DELETE(会话终止)。
+//
+// 新 session 建立时(getServer 回调)据 token 调用 ToolFilter 裁剪可见工具集,
+// 为该 session 构建只注册可见子集的独立 server;真权限仍由后端 casbin 承担。
 func HTTPHandler(config *Config) http.Handler {
-	s := NewServer(config)
-	h := mcpsdk.NewStreamableHTTPHandler(func(_ *http.Request) *mcpsdk.Server {
-		return s
+	h := mcpsdk.NewStreamableHTTPHandler(func(r *http.Request) *mcpsdk.Server {
+		specs := config.ToolsSpec
+		if config.ToolFilter != nil {
+			token := tokenFromContext(r.Context()) // requireToken 已注入,白拿
+			specs = visibleTools(r.Context(), config.ToolFilter, token, config.ToolsSpec)
+		}
+		return newServerWithTools(config, specs)
 	}, nil)
 
 	return requireToken(config.TokenValidator, h)

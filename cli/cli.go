@@ -45,7 +45,7 @@ func RegisterCLI(rootCmd *cobra.Command) {
 
 	// 指定产物输出路径
 	cmd.Flags().StringVar(&outPath, "output",
-		"internal/modules/mcp/tools_generated.go", "产物输出路径")
+		"internal/http/mcp/generated.go", "产物输出路径")
 
 	rootCmd.AddCommand(cmd)
 }

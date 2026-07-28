@@ -9,6 +9,7 @@ import (
 	"go/format"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +65,10 @@ func Run(swaggerPath, outPath, prefix, replacePrefix string) error {
 	formatted, err := format.Source(buf.Bytes())
 	if err != nil {
 		return errors.Wrap(err, "格式化产物失败(产物可能非法,请检查模板)")
+	}
+	// 输出目录可能尚不存在(如 internal/modules/mcp/),WriteFile 不会自动创建,需先 MkdirAll。
+	if err = os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return errors.Wrap(err, "创建输出目录失败")
 	}
 	if err = os.WriteFile(outPath, formatted, 0o600); err != nil {
 		return errors.Wrap(err, "写入产物失败")

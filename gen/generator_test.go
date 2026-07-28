@@ -145,3 +145,19 @@ func TestRunDuplicateName(t *testing.T) {
 		t.Fatalf("不应失败: %v", err)
 	}
 }
+
+// TestRunCreatesOutputDir 验证 outPath 的父目录不存在时,Run 会递归自动创建后写入。
+func TestRunCreatesOutputDir(t *testing.T) {
+	dir := t.TempDir()
+	swaggerPath := filepath.Join(dir, "swagger.json")
+	outPath := filepath.Join(dir, "a", "b", "c", "tools_generated.go") // a/b/c 尚不存在
+	if err := os.WriteFile(swaggerPath, []byte(fixtureSwagger), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+		t.Fatalf("Run 应自动创建输出目录: %v", err)
+	}
+	if _, err := os.Stat(outPath); err != nil {
+		t.Errorf("产物未写入嵌套目录: %v", err)
+	}
+}

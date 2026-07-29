@@ -34,7 +34,7 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 ### 包边界(刻意为之,勿破)
 
 - **`gen` 故意不 import 根 `mcp` 包**——避免把运行时依赖拉进构建期工具。生成器用内部 `toolDef`/`paramDef` 类型,产物通过模块路径 `swaggerMcp "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang"` 引用 `ToolSpec`/`ParamSpec`。若要改 `ToolSpec` 字段,必须**同时**改 `gen` 的 `toolDef`、模板(`generator.go` 末尾 `toolsTemplateText`)与根包类型,三者保持对齐。
-- **`cli` 自包含**:`PersistentPreRunE` 返回 nil 以覆盖消费方 rootCmd 的 `app.Setup`,命令不依赖运行时配置/基础设施。权限表通过 `WithPermProvider` 闭包注入(库不 import 业务 perm 包)。
+- **`cli` 自包含**:`PersistentPreRunE` 返回 nil 以覆盖消费方 rootCmd 的 `app.Setup`,命令不依赖运行时配置/基础设施。
 - **`http` 是挂载层**:`Mount(r *gin.Engine, config)` 注册 `/mcp`,用 `Any` 覆盖 POST/GET(SSE)/DELETE。
 
 ### 核心设计原则:MCP 层不做业务鉴权
@@ -51,8 +51,6 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 
 落点依赖 go-sdk 的 session 模型:`NewStreamableHTTPHandler` 的 `getServer` 回调**仅在新 session 建立时(initialize)调用一次**(SDK `streamable.go` 行为,设计文档 `docs/plans/2026-07-28-mcp-tool-filter-design.md` 有核查),故每个 session 用 `newServerWithTools` 独立构建、按当时 token 算定的工具子集绑定。`ToolFilter == nil` 或返回 `nil` → 全量(向后兼容,默认);返回空切片 → 该 session 一个工具都看不到。
 
-`ToolSpec.Resource`/`Action` 携带 casbin obj/act,由生成器据声明式权限表填入(`PermLookup`);启用权限填充时,生成器**强制穷举**——任何 swagger 路由未在权限表声明即报错(防漏配)。
-
 ### context 注入流向
 
 两条同模式的数据流,均「HTTP 层注入 → forward 层读取」:
@@ -62,7 +60,9 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 
 ### 透传 handler 的参数装配(`tools_register.go`)
 
-`ToolSpec.handler` 是所有 tool 共用的闭包:从 MCP `Arguments` 取参,按 `ParamSpec.In`(`path`/`query`/`body`)分别填 `{name}` 占位 / 拼 query string / 聚 body,委托 `callBackend` → `forward`。注意无 body 参数时传 `untyped nil`,避免 forward 把持有 map 类型的 nil interface 误判为非 nil 而发送空请求体。后端响应按 `backendResponse`(镜像后端统一响应结构)解析:成功回传 `data`,失败回 `IsError` 结果(让 LLM 自我纠正,而非 protocol error)。
+`ToolSpec.handler` 是所有 tool 共用的闭包:从 MCP `Arguments` 取参,按 `ParamSpec.In`(`path`/`query`/`body`)分别填 `{name}` 占位 / 拼 query string / 聚 body,委托 `callBackend` → `forward`。注意无 body 参数时传 `untyped nil`,避免 forward 把持有 map 类型的 nil interface 误判为非 nil 而发送空请求体。
+
+后端响应的处理抽成 `Config.ResponseHandler`(`config.go`,与 `TokenValidator`/`ToolFilter` 同构的注入钩子):forward 读完后端响应体,把 `(body, statusCode)` 交给该钩子,返回 `(text, ok)`——`ok=true` 回传正常文本结果,`ok=false` 回传 `IsError` 结果(让 LLM 自我纠正,而非 protocol error);HTTP 层面出错(构造/发送请求、读响应体)才返回 Go error。`ResponseHandler == nil` 时用 `DefaultResponseHandler`(沿用 `backendResponse` 的 `{success,code,message,data}` 默认结构,向后兼容)。钩子随 Config → `newServerWithTools` → `registerGeneratedTools` → `handler` 闭包 → `callBackend` 一路透传。
 
 ## Testing conventions
 

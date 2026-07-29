@@ -53,7 +53,6 @@ MCP 客户端 (Claude 等)
 - **声明式生成** —— swagger 是唯一事实来源,产物稳定可复现(排序后渲染,两次生成字节级一致)。
 - **透明网关** —— tool handler 统一透传,鉴权/RBAC 全在后端,MCP 层零业务耦合。
 - **按 token 裁剪可见性** —— 每个 session 据当前 token 构建「只注册可见子集」的独立 server(裁剪 `tools/list`,真权限仍由后端 casbin 把关)。
-- **强制权限穷举** —— 传入声明式权限表后,swagger 里任何未声明权限的路由都会让生成报错,防止漏配。
 - **客户端 IP 透传** —— gin 解析的真实客户端 IP 经 `X-Real-IP` 透传到后端,供审计/风控。
 - **一刀切鉴权** —— 所有 HTTP 方法(含 initialize 握手、SSE、会话终止)都强制 Bearer token。
 
@@ -78,7 +77,7 @@ MCP 客户端 (Claude 等)
 
 ## 快速开始
 
-本库被主项目 import 使用。集成分四步。
+本库被主项目 import 使用。集成分四步(后两步可选)。
 
 ### 1. 生成工具声明
 
@@ -87,13 +86,10 @@ MCP 客户端 (Claude 等)
 ```go
 import (
     mcpcli "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang/cli"
-    "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang/gen"
 )
 
 func init() {
-    mcpcli.RegisterCLI(rootCmd, mcpcli.WithPermProvider(func() []gen.PermSpec {
-        return myperms.All() // 你的声明式权限表(可选)
-    }))
+    mcpcli.RegisterCLI(rootCmd)
 }
 ```
 
@@ -143,14 +139,10 @@ func main() {
 
 ```go
 config.ToolFilter = func(ctx context.Context, token string, all []mcp.ToolSpec) []mcp.ToolSpec {
-    perms := loadUserPerms(token)
+    allowed := allowedToolNames(token) // 据业务权限返回允许的工具名集合
     var visible []mcp.ToolSpec
     for _, t := range all {
-        if t.Resource == "" { // 公开 tool,直接放行
-            visible = append(visible, t)
-            continue
-        }
-        if perms.Has(t.Resource, t.Action) {
+        if allowed.Has(t.Name) {
             visible = append(visible, t)
         }
     }
@@ -159,6 +151,25 @@ config.ToolFilter = func(ctx context.Context, token string, all []mcp.ToolSpec) 
 ```
 
 返回 `nil` 表示全部可见(默认,向后兼容);返回空切片表示全部不可见。
+
+### 4.(可选)自定义后端响应处理
+
+`ResponseHandler` 决定如何把后端 HTTP 响应转成回传给 LLM 的文本。默认实现 `DefaultResponseHandler` 假设后端返回 `{success, code, message, data}` 统一响应;若你的后端响应结构不同,传入自定义实现即可:
+
+```go
+config.ResponseHandler = func(ctx context.Context, body []byte, statusCode int) (string, bool) {
+    var r myapp.Response // 你的后端统一响应类型
+    if err := json.Unmarshal(body, &r); err != nil {
+        return "解析响应失败", false
+    }
+    if r.Errno != 0 {
+        return r.Errmsg, false // 失败文本,isError 结果
+    }
+    return string(r.Data), true // 成功文本,正常结果
+}
+```
+
+返回 `ok=true` 库构造正常结果,`ok=false` 构造 `isError` 结果(让 LLM 自我纠正,而非 protocol error)。不设置该字段时用 `DefaultResponseHandler`(向后兼容)。
 
 ## CLI 参考
 
@@ -171,8 +182,6 @@ config.ToolFilter = func(ctx context.Context, token string, all []mcp.ToolSpec) 
 | `--replace-prefix` | `/api/v1` | 替换后的 API 前缀(透传目标) |
 | `--output` | `internal/http/mcp/generated.go` | 产物输出路径 |
 
-`WithPermProvider` 注入声明式权限表后,生成器会把每条路由的 casbin `Resource/Action` 填入 `ToolSpec`,并**强制穷举**:swagger 中任何未在权限表声明的路由都会导致生成失败并列出缺失路径。
-
 ## 配置参考
 
 `mcp.Config`:
@@ -184,6 +193,7 @@ config.ToolFilter = func(ctx context.Context, token string, all []mcp.ToolSpec) 
 | `TokenValidator` | 校验客户端 Bearer token 的函数;返回 nil 表示通过。MCP 层**唯一**的鉴权动作 |
 | `ToolsSpec` | 对外暴露的 tool 声明表(通常即 `GeneratedTools`) |
 | `ToolFilter` | 可选,按 token 过滤可见工具。`nil` 时全量暴露 |
+| `ResponseHandler` | 可选,把后端响应转成回传 LLM 的文本并判定成败。`nil` 时用 `DefaultResponseHandler` |
 
 `ToolSpec` 字段:
 
@@ -192,7 +202,6 @@ config.ToolFilter = func(ctx context.Context, token string, all []mcp.ToolSpec) 
 | `Name` | 工具名(生成器按 path+method 启发式推导) |
 | `Method` / `Path` | HTTP 方法与已映射路径(`/api/v1/*`,path 参数以 `{name}` 占位) |
 | `Desc` | 描述(合并 swagger summary + description) |
-| `Resource` / `Action` | casbin obj/act;`Resource==""` 表示公开 tool |
 | `Params` | 参数表,`In` 为 `path` / `query` / `body` |
 
 ## 工具命名规则

@@ -14,16 +14,12 @@ import (
 )
 
 // ToolSpec 描述单个对外 MCP tool 的声明:HTTP 方法/路径/参数,由生成器据 swagger 产出。
-// Resource/Action 是该 tool 透传到后端 /api/v1/* 时所需的 casbin 权限,由声明式权限表填入,
-// 供 ToolFilter 按当前用户权限裁剪可见性;"" 表示公开 tool(ToolFilter 直接放行)。
 type ToolSpec struct {
-	Name     string
-	Method   string
-	Path     string // 已映射到 /api/v1/*,path 参数以 {name} 占位
-	Desc     string
-	Resource string // casbin obj;"" 表示公开 tool
-	Action   string // casbin act(r/u/d/o);Resource=="" 时忽略
-	Params   []ParamSpec
+	Name   string
+	Method string
+	Path   string // 已映射到 /api/v1/*,path 参数以 {name} 占位
+	Desc   string
+	Params []ParamSpec
 }
 
 // ParamSpec 描述 tool 的单个参数。
@@ -42,21 +38,24 @@ func visibleTools(ctx context.Context, f ToolFilter, token string, all []ToolSpe
 	if f == nil {
 		return all
 	}
+
 	if got := f(ctx, token, all); got != nil {
 		return got
 	}
+
 	return all
 }
 
 // registerGeneratedTools 遍历 generatedTools(由 gen-mcp-tools 生成),注册到 server;
 // handler 统一透传到 /api/v1/*,鉴权由后端 APIKeyAuth + casbin 承担。
-func registerGeneratedTools(s *mcpsdk.Server, baseURL string, generatedTools []ToolSpec) {
+// handle 决定后端响应如何转成回传 LLM 的文本(nil 时用 DefaultResponseHandler)。
+func registerGeneratedTools(s *mcpsdk.Server, baseURL string, generatedTools []ToolSpec, handle ResponseHandler) {
 	for _, ts := range generatedTools {
 		s.AddTool(&mcpsdk.Tool{
 			Name:        ts.Name,
 			Description: ts.Desc,
 			InputSchema: ts.inputSchema(),
-		}, ts.handler(baseURL))
+		}, ts.handler(baseURL, handle))
 	}
 }
 
@@ -86,10 +85,10 @@ func (ts ToolSpec) inputSchema() toolInputSchema {
 	return toolInputSchema{Type: "object", Properties: props, Required: required}
 }
 
-// handler 返回通用透传 handler:闭包捕获 baseURL,从 Arguments 取参 → 填 path 占位 / 拼
-// query / 聚 body,委托 callBackend 回环 /api/v1/*。无 body 参数时传 untyped nil,避免
+// handler 返回通用透传 handler:闭包捕获 baseURL 与响应处理 handle,从 Arguments 取参 → 填 path
+// 占位 / 拼 query / 聚 body,委托 callBackend 回环 /api/v1/*。无 body 参数时传 untyped nil,避免
 // forward 把持有 map 类型的 nil interface 误判为非 nil 而发送空请求体。
-func (ts ToolSpec) handler(baseURL string) mcpsdk.ToolHandler {
+func (ts ToolSpec) handler(baseURL string, handle ResponseHandler) mcpsdk.ToolHandler {
 	return func(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
 		var args map[string]any
 		if req.Params != nil && len(req.Params.Arguments) > 0 {
@@ -119,6 +118,7 @@ func (ts ToolSpec) handler(baseURL string) mcpsdk.ToolHandler {
 		if len(body) > 0 {
 			bodyArg = body
 		}
-		return callBackend(ctx, baseURL, ts.Method, path, q.Encode(), bodyArg)
+
+		return callBackend(ctx, handle, baseURL, ts.Method, path, q.Encode(), bodyArg)
 	}
 }

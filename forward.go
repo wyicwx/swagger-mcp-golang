@@ -18,7 +18,7 @@ import (
 var httpClient = &http.Client{Timeout: 30 * time.Second}
 
 // backendResponse 镜像后端统一响应 utils.response——internal/utils/response.go,
-// 仅提取 LLM 关心的字段。
+// 仅提取 LLM 关心的字段。供 DefaultResponseHandler 使用。
 type backendResponse struct {
 	Success bool            `json:"success"`
 	Code    string          `json:"code"`
@@ -26,21 +26,36 @@ type backendResponse struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+// DefaultResponseHandler 是 ResponseHandler 的默认实现:假设后端返回 {success,code,message,data}
+// 统一响应,success=true 时把 data 原样回传,false 时把 message 作为失败文本。
+// 作为 Config.ResponseHandler 为 nil 时的兜底,保持向后兼容。
+func DefaultResponseHandler(_ context.Context, body []byte, statusCode int) (string, bool) {
+	var br backendResponse
+	if err := json.Unmarshal(body, &br); err != nil {
+		return fmt.Sprintf("解析后端响应失败 (status=%d)", statusCode), false
+	}
+	if !br.Success {
+		return fmt.Sprintf("后端拒绝 (code=%s): %s", br.Code, br.Message), false
+	}
+	return string(br.Data), true
+}
+
 // callBackend 从 context 取出鉴权 middleware 注入的 token,委托 forward 执行透传。
-// 认证与 RBAC 全部由后端 /api/v1/* 路由的 APIKeyAuth + Casbin 承担。
-func callBackend(ctx context.Context, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
+// handle 决定如何把后端响应转成回传 LLM 的文本;nil 时用 DefaultResponseHandler。
+func callBackend(ctx context.Context, handle ResponseHandler, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
 	token := tokenFromContext(ctx)
 	if token == "" {
 		return nil, errors.New("missing API key in context (auth middleware did not run?)")
 	}
-	return forward(ctx, token, baseURL, method, path, rawQuery, body)
+	return forward(ctx, token, handle, baseURL, method, path, rawQuery, body)
 }
 
 // forward 以 token 作为 Bearer 凭据,回环调用 baseURL+path 的后端接口。
 //
 // 抽离自 callBackend 以便独立测试(仅需 context.Context + token,不依赖 MCP 框架 API)。
-// 后端返回的统一响应被解析:成功时把 data 原样回传给 LLM,失败时把 message 作为 isError 结果返回。
-func forward(ctx context.Context, token, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
+// 响应体读完后交给 handle 判定成败并取回文本:ok=true 构造正常结果,ok=false 构造 isError 结果。
+// 仅在 HTTP 层面出错(构造/发送请求、读响应体)时返回 Go error。
+func forward(ctx context.Context, token string, handle ResponseHandler, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		buf, err := json.Marshal(body)
@@ -73,14 +88,19 @@ func forward(ctx context.Context, token, baseURL, method, path, rawQuery string,
 	}
 	defer func() { _ = resp.Body.Close() }() //nolint:errcheck // 透传响应体关闭错误不影响主流程
 
-	var br backendResponse
-	if err := json.NewDecoder(resp.Body).Decode(&br); err != nil {
-		return errorResult(fmt.Sprintf("解析后端响应失败 (status=%d)", resp.StatusCode)), nil
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, errors.Wrap(err, "读取后端响应体失败")
 	}
-	if !br.Success {
-		return errorResult(fmt.Sprintf("后端拒绝 (code=%s): %s", br.Code, br.Message)), nil
+
+	if handle == nil {
+		handle = DefaultResponseHandler
 	}
-	return textResult(string(br.Data)), nil
+	text, ok := handle(ctx, respBody, resp.StatusCode)
+	if ok {
+		return textResult(text), nil
+	}
+	return errorResult(text), nil
 }
 
 // textResult 构造成功结果:把后端 data 作为文本回传给 LLM。

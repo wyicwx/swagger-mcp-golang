@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -34,7 +35,7 @@ func TestForward_ForwardsTokenAndPath(t *testing.T) {
 		})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", srv.URL, http.MethodGet, "/api/v1/products", "page=1&page_size=20", nil)
+	res, err := forward(context.Background(), "sk_live_test", nil, srv.URL, http.MethodGet, "/api/v1/products", "page=1&page_size=20", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -60,7 +61,7 @@ func TestForward_BackendError(t *testing.T) {
 		})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	res, err := forward(context.Background(), "sk_live_test", nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -82,7 +83,7 @@ func TestForward_PostBody(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"id": 9}})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", srv.URL, http.MethodPost, "/api/v1/products", "",
+	res, err := forward(context.Background(), "sk_live_test", nil, srv.URL, http.MethodPost, "/api/v1/products", "",
 		map[string]any{"name": "Gadget", "price": 12.5})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -107,7 +108,7 @@ func TestForward_ForwardsClientIP(t *testing.T) {
 	})
 
 	ctx := WithClientIP(context.Background(), "203.0.113.9")
-	res, err := forward(ctx, "sk_live_test", srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	res, err := forward(ctx, "sk_live_test", nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -127,11 +128,45 @@ func TestForward_NoClientIPHeaderWhenAbsent(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
 	})
 
-	if _, err := forward(context.Background(), "sk_live_test", srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
+	if _, err := forward(context.Background(), "sk_live_test", nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if gotIP != "" {
 		t.Errorf("X-Real-IP = %q, want empty when no IP in context", gotIP)
+	}
+}
+
+// TestForward_CustomResponseHandler 验证 Config 注入的 ResponseHandler 真正接管响应判定:
+// 即便后端返回 success==false,自定义 handler 仍可据自有规则把它判成成功并改写文本。
+func TestForward_CustomResponseHandler(t *testing.T) {
+	srv := withBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "code": "X", "message": "raw"})
+	})
+
+	called := false
+	handle := func(_ context.Context, body []byte, status int) (string, bool) {
+		called = true
+		if status != 200 {
+			t.Errorf("status = %d, want 200", status)
+		}
+		if !strings.Contains(string(body), `"success":false`) {
+			t.Errorf("body = %s, want raw bytes passed through", body)
+		}
+		return "custom-text", true // 故意把失败判成成功
+	}
+
+	res, err := forward(context.Background(), "sk_live_test", handle, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !called {
+		t.Fatal("自定义 ResponseHandler 未被调用")
+	}
+	if res.IsError {
+		t.Fatalf("自定义 handler 判定成功,应返回正常结果,got error: %s", textOf(res))
+	}
+	if textOf(res) != "custom-text" {
+		t.Errorf("文本 = %q, want %q", textOf(res), "custom-text")
 	}
 }
 

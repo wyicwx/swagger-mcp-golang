@@ -28,11 +28,15 @@ func requireToken(v TokenValidator, next http.Handler) http.Handler {
 			unauthorized(w)
 			return
 		}
+
 		if err := v(r.Context(), token); err != nil {
 			unauthorized(w)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tokenCtxKey{}, token)))
+
+		req := r.WithContext(context.WithValue(r.Context(), tokenCtxKey{}, token))
+
+		next.ServeHTTP(w, req)
 	})
 }
 

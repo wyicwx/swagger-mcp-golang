@@ -25,7 +25,7 @@ func newServerWithTools(config *Config, specs []ToolSpec) *mcpsdk.Server {
 		Version: config.Version,
 	}, nil)
 
-	registerGeneratedTools(s, config.BackendURL, specs)
+	registerGeneratedTools(s, config.BackendURL, specs, config.ResponseHandler)
 
 	return s
 }
@@ -38,10 +38,12 @@ func newServerWithTools(config *Config, specs []ToolSpec) *mcpsdk.Server {
 func HTTPHandler(config *Config) http.Handler {
 	h := mcpsdk.NewStreamableHTTPHandler(func(r *http.Request) *mcpsdk.Server {
 		specs := config.ToolsSpec
+
 		if config.ToolFilter != nil {
-			token := tokenFromContext(r.Context()) // requireToken 已注入,白拿
+			token := tokenFromContext(r.Context()) // requireToken 已注入
 			specs = visibleTools(r.Context(), config.ToolFilter, token, config.ToolsSpec)
 		}
+
 		return newServerWithTools(config, specs)
 	}, nil)
 

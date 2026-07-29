@@ -26,7 +26,7 @@ func WithPermProvider(fn func() []gen.PermSpec) Option {
 	return func(c *config) { c.permProvider = fn }
 }
 
-// RegisterCLI 把 mcp 相关子命令(stock gen-mcp-tools)挂到 rootCmd。
+// RegisterCLI 把 mcp 相关子命令(gen-mcp-tools)挂到 rootCmd。
 // gen-mcp-tools 是 build-time 工具,以 PersistentPreRunE 覆盖 rootCmd 的 app.Setup,
 // 不依赖运行时配置与基础设施;命令定义、flag 全部留在本自包含子包内。
 // opts 用于注入声明式权限表(WithPermProvider),使生成产物带 ToolFilter 所需的权限字段。

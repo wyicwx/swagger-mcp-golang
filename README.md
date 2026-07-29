@@ -82,7 +82,7 @@ MCP 客户端 (Claude 等)
 
 ### 1. 生成工具声明
 
-把 `gen-mcp-tools` 子命令挂到主项目的根命令(示例中根命令名为 `stock`):
+把 `gen-mcp-tools` 子命令挂到主项目的根命令(示例中根命令名为 `app`):
 
 ```go
 import (
@@ -100,7 +100,7 @@ func init() {
 运行生成:
 
 ```bash
-stock gen-mcp-tools \
+app gen-mcp-tools \
   --swagger path/to/swagger.json \
   --output  internal/mcp/generated.go \
   --prefix  /web \

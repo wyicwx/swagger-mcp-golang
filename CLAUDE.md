@@ -44,12 +44,15 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 - `requireToken`(auth.go)是**一刀切**的 token 存在性校验:对每个请求(含 initialize 握手)都要求有效 Bearer token,通过后把 token 注入 context。它**不做任何业务权限判断**。
 - 真正的认证与 RBAC 由后端 `/api/v1/*` 的 `APIKeyAuth + casbin` 承担。`forward.go` 只是带上 `Authorization: Bearer <token>` 回环调用,后端 casbin 是唯一权限真相源与兜底安全边界。
 - **不要**在本层加角色/黑名单/业务鉴权逻辑——那是消费方或后端的事。
+- 自定义工具(`CustomTool`)的 handler 直通 go-sdk,**不走 forward**,自然也不会经后端鉴权。它保持同一约束:库不给自定义工具加任何鉴权,若需要则由消费方在 handler 内自行处理。
 
 ### 可见性过滤是「软」的,调用鉴权仍归后端
 
 `ToolFilter func(ctx, token, all []ToolSpec) []ToolSpec`(`config.go`)是**消费方注入的钩子**(与 `TokenValidator` 同构:库定义钩子,调用方填实现)。它只裁剪 `tools/list` 里 LLM 能看到哪些工具,不影响「能不能调」——被藏掉的工具在 session 内既看不到也调不到(list/call 天然一致),但跨 token 的真权限仍由后端 casbin 兜底。可见性配错绝不会放行越权调用。
 
 落点依赖 go-sdk 的 session 模型:`NewStreamableHTTPHandler` 的 `getServer` 回调**仅在新 session 建立时(initialize)调用一次**(SDK `streamable.go` 行为,设计文档 `docs/plans/2026-07-28-mcp-tool-filter-design.md` 有核查),故每个 session 用 `newServerWithTools` 独立构建、按当时 token 算定的工具子集绑定。`ToolFilter == nil` 或返回 `nil` → 全量(向后兼容,默认);返回空切片 → 该 session 一个工具都看不到。
+
+`CustomToolFilter`(`config.go`)与 `ToolFilter` 同构(`func(ctx, token, all []CustomTool) []CustomTool`),独立裁剪**自定义工具**的可见性,二者互不影响:任一为 nil 时对应那一类全量。HTTPHandler 里两个 filter 各自判 nil(见下「透传 handler 与自定义工具的注册分流」)。
 
 ### context 注入流向
 
@@ -63,6 +66,17 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 `ToolSpec.handler` 是所有 tool 共用的闭包:从 MCP `Arguments` 取参,按 `ParamSpec.In`(`path`/`query`/`body`)分别填 `{name}` 占位 / 拼 query string / 聚 body,委托 `callBackend` → `forward`。注意无 body 参数时传 `untyped nil`,避免 forward 把持有 map 类型的 nil interface 误判为非 nil 而发送空请求体。
 
 后端响应的处理抽成 `Config.ResponseHandler`(`config.go`,与 `TokenValidator`/`ToolFilter` 同构的注入钩子):forward 读完后端响应体,把 `(body, statusCode)` 交给该钩子,返回 `(text, ok)`——`ok=true` 回传正常文本结果,`ok=false` 回传 `IsError` 结果(让 LLM 自我纠正,而非 protocol error);HTTP 层面出错(构造/发送请求、读响应体)才返回 Go error。`ResponseHandler == nil` 时用 `DefaultResponseHandler`(沿用 `backendResponse` 的 `{success,code,message,data}` 默认结构,向后兼容)。钩子随 Config → `newServerWithTools` → `registerGeneratedTools` → `handler` 闭包 → `callBackend` 一路透传。
+
+### 自定义工具的注册分流(`tools_register.go`)
+
+除 swagger 生成的工具外,消费方可经 `Config.CustomTools []CustomTool` 注册行为完全自定的 tool。`CustomTool`(`config.go`)直接持有 go-sdk 原生 `*mcpsdk.Tool` + `mcpsdk.ToolHandler`——handler **不走 forward/callBackend**,不经后端透传,适用于本地计算、调外部服务等。两类工具在 `tools_register.go` 里**分两个注册函数**:
+
+- `registerGeneratedTools`(`ToolSpec` → `ts.handler(...)` 透传闭包,见上一节)。
+- `registerCustomTools`(`CustomTool` → 原样 `s.AddTool(ct.Tool, ct.Handler)`,无包装)。
+
+二者都在 `newServerWithTools`(`server.go`)里被调用:`newServerWithTools(config, specs, customTools)` 同时接收生成工具与自定义工具的(可能已过滤的)子集,逐类注册。`HTTPHandler` 的 `getServer` 回调按 token 分别用 `visibleTools` / `visibleCustomTools`(两个同构纯函数,均「nil→全量,空切片→全空」)裁剪两类工具后再传入。
+
+类型对齐约束:`ToolSpec` 的字段是生成器与运行时共享的契约(改它须同步 `gen` 的 `toolDef`、模板、根包类型);`CustomTool` **不参与代码生成**,消费方手写,与 `gen` 子包解耦,不受该约束影响。
 
 ## Testing conventions
 

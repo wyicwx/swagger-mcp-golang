@@ -36,8 +36,12 @@ MCP 客户端 (Claude 等)
 │    injectClientIP  ──▶  X-Real-IP                │
 │    requireToken    ──▶  校验 API Key,注入 ctx    │
 │    StreamableHTTPHandler                         │
-│      └ 按 token 裁剪可见工具 (ToolFilter)         │
-│      └ tool handler ──▶ forward                 │
+│      └ 按 token 裁剪可见工具                      │
+│        · 生成工具:ToolFilter                     │
+│        · 自定义工具:CustomToolFilter             │
+│      └ tool handler 二选一                       │
+│        · 生成工具 ──▶ forward(透传后端)         │
+│        · 自定义工具 ──▶ 调用方 Handler(本地)   │
 └──────────────────────────────────────────────────┘
    │  <Method>  BackendURL + /api/v1/...
    │  Authorization: Bearer <apikey>     (原样透传)
@@ -67,7 +71,7 @@ MCP 客户端 (Claude 等)
 │   └── cli.go
 ├── http/               # gin 挂载入口
 │   └── mount.go
-├── config.go           # Config / TokenValidator / ToolFilter
+├── config.go           # Config / TokenValidator / ToolFilter / CustomTool / CustomToolFilter
 ├── tools_register.go   # ToolSpec/ParamSpec 类型 + 注册与透传逻辑
 ├── forward.go          # 回环透传到后端 /api/v1/*
 ├── auth.go             # requireToken 一刀切鉴权 middleware

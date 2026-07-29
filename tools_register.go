@@ -46,6 +46,21 @@ func visibleTools(ctx context.Context, f ToolFilter, token string, all []ToolSpe
 	return all
 }
 
+// visibleCustomTools 应用 CustomToolFilter,返回最终注册到 server 的自定义工具集。
+// f 为 nil 或返回 nil 时原样返回 all(全量,向后兼容);返回空切片则全部不可见。
+// 与 visibleTools 同构,抽成纯函数(不依赖 mcpsdk.Server)便于独立测试。
+func visibleCustomTools(ctx context.Context, f CustomToolFilter, token string, all []CustomTool) []CustomTool {
+	if f == nil {
+		return all
+	}
+
+	if got := f(ctx, token, all); got != nil {
+		return got
+	}
+
+	return all
+}
+
 // registerGeneratedTools 遍历 generatedTools(由 gen-mcp-tools 生成),注册到 server;
 // handler 统一透传到 /api/v1/*,鉴权由后端 APIKeyAuth + casbin 承担。
 // handle 决定后端响应如何转成回传 LLM 的文本(nil 时用 DefaultResponseHandler)。
@@ -56,6 +71,14 @@ func registerGeneratedTools(s *mcpsdk.Server, baseURL string, generatedTools []T
 			Description: ts.Desc,
 			InputSchema: ts.inputSchema(),
 		}, ts.handler(baseURL, handle))
+	}
+}
+
+// registerCustomTools 遍历 customTools,逐个 AddTool 到 server。handler 由调用方完全掌控,
+// 不经 forward/callBackend 透传到后端。与生成工具的注册逻辑隔离,便于审计与维护。
+func registerCustomTools(s *mcpsdk.Server, customTools []CustomTool) {
+	for _, ct := range customTools {
+		s.AddTool(ct.Tool, ct.Handler)
 	}
 }
 

@@ -1,6 +1,10 @@
 package mcp
 
-import "context"
+import (
+	"context"
+
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
 
 // Config 描述 MCP 网关的构建配置。
 type Config struct {
@@ -17,6 +21,12 @@ type Config struct {
 	// ToolFilter 可选:按 token 过滤对外暴露的工具。nil 时全量暴露(默认行为,向后兼容)。
 	// 由调用方实现:MCP 层不预设角色/token/黑名单任何规则模型。
 	ToolFilter ToolFilter
+	// CustomTools 是行为自定的 tool 集合(不经后端透传):Handler 直接由调用方掌控。
+	// 与 ToolsSpec(生成工具)独立注册,二者可并存。
+	CustomTools []CustomTool
+	// CustomToolFilter 可选:按 token 过滤自定义工具的可见性,语义同 ToolFilter。
+	// nil 时全量暴露(默认行为,向后兼容);与 ToolFilter 互不影响。
+	CustomToolFilter CustomToolFilter
 	// ResponseHandler 处理后端 HTTP 响应:据响应体与状态码判定成功/失败,并给出回传给 LLM 的文本。
 	// nil 时用 DefaultResponseHandler(假设后端返回 {success,code,message,data} 统一响应)。
 	// 调用方可据此适配自有后端的响应结构。
@@ -32,6 +42,22 @@ type TokenValidator func(ctx context.Context, token string) error
 // 返回空切片 = 全部不可见。
 // 仅裁剪 tools/list 的可见性;真正的调用鉴权仍由后端 casbin 承担(MCP 层不做业务鉴权)。
 type ToolFilter func(ctx context.Context, token string, all []ToolSpec) []ToolSpec
+
+// CustomTool 描述一个行为完全自定的对外 MCP tool:消费方直接提供 go-sdk 的 Tool 声明
+// 与 handler,不经 forward/callBackend 透传到后端。适用于本地计算、外部服务调用、
+// 多源聚合等不依赖后端 /api/v1/* 的场景。
+//
+// 自定义工具不引入业务鉴权(保持「MCP 层不做业务鉴权」约束):Handler 若需鉴权,
+// 由调用方在 Handler 内自行处理。
+type CustomTool struct {
+	Tool    *mcpsdk.Tool
+	Handler mcpsdk.ToolHandler
+}
+
+// CustomToolFilter 由调用方实现:给定 token 与全量自定义工具表,返回该 token 可见的子集。
+// 语义与 ToolFilter 一致:返回 nil = 全部可见(向后兼容,默认);返回空切片 = 全部不可见。
+// 仅裁剪 tools/list 的可见性,与 ToolFilter 互不影响。
+type CustomToolFilter func(ctx context.Context, token string, all []CustomTool) []CustomTool
 
 // ResponseHandler 由调用方实现:给定后端响应体(已读完)与 HTTP 状态码,判定本次调用成功与否,
 // 并返回回传给 LLM 的文本。ok=true 时库构造正常结果(textResult),ok=false 时构造 isError

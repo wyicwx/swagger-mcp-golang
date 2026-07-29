@@ -9,23 +9,24 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// NewServer 构建注册了全部 ToolsSpec 的 MCP server(供「不过滤」路径与测试使用)。
+// NewServer 构建注册了全部 ToolsSpec 与 CustomTools 的 MCP server(供「不过滤」路径与测试使用)。
 // 鉴权不在 server 层做——由 HTTPHandler 用 requireToken middleware 套在 StreamableHTTPHandler
 // 外层实现(一刀切要求 Bearer token)。
 func NewServer(config *Config) *mcpsdk.Server {
-	return newServerWithTools(config, config.ToolsSpec)
+	return newServerWithTools(config, config.ToolsSpec, config.CustomTools)
 }
 
-// newServerWithTools 构建一个注册了指定工具子集的 server。
-// HTTPHandler 的 getServer 回调按 token 过滤出可见子集后调用本函数,
+// newServerWithTools 构建一个注册了指定工具子集(生成工具 + 自定义工具)的 server。
+// HTTPHandler 的 getServer 回调按 token 过滤出两类工具的可见子集后调用本函数,
 // 为每个新 session 构建独立的 server(注册集由参数决定)。
-func newServerWithTools(config *Config, specs []ToolSpec) *mcpsdk.Server {
+func newServerWithTools(config *Config, specs []ToolSpec, customTools []CustomTool) *mcpsdk.Server {
 	s := mcpsdk.NewServer(&mcpsdk.Implementation{
 		Name:    config.Name,
 		Version: config.Version,
 	}, nil)
 
 	registerGeneratedTools(s, config.BackendURL, specs, config.ResponseHandler)
+	registerCustomTools(s, customTools)
 
 	return s
 }
@@ -33,18 +34,24 @@ func newServerWithTools(config *Config, specs []ToolSpec) *mcpsdk.Server {
 // HTTPHandler 返回套好一刀切鉴权的 MCP HTTP handler(Streamable HTTP),供 http 层挂载到 /mcp。
 // handler 同时覆盖 POST(工具调用)、GET(SSE 广播流)、DELETE(会话终止)。
 //
-// 新 session 建立时(getServer 回调)据 token 调用 ToolFilter 裁剪可见工具集,
-// 为该 session 构建只注册可见子集的独立 server;真权限仍由后端 casbin 承担。
+// 新 session 建立时(getServer 回调)据 token 分别调用 ToolFilter / CustomToolFilter 裁剪
+// 两类工具的可见子集,为该 session 构建只注册可见子集的独立 server;真权限仍由后端 casbin 承担。
 func HTTPHandler(config *Config) http.Handler {
 	h := mcpsdk.NewStreamableHTTPHandler(func(r *http.Request) *mcpsdk.Server {
 		specs := config.ToolsSpec
+		customs := config.CustomTools
 
-		if config.ToolFilter != nil {
+		if config.ToolFilter != nil || config.CustomToolFilter != nil {
 			token := tokenFromContext(r.Context()) // requireToken 已注入
-			specs = visibleTools(r.Context(), config.ToolFilter, token, config.ToolsSpec)
+			if config.ToolFilter != nil {
+				specs = visibleTools(r.Context(), config.ToolFilter, token, config.ToolsSpec)
+			}
+			if config.CustomToolFilter != nil {
+				customs = visibleCustomTools(r.Context(), config.CustomToolFilter, token, config.CustomTools)
+			}
 		}
 
-		return newServerWithTools(config, specs)
+		return newServerWithTools(config, specs, customs)
 	}, nil)
 
 	return requireToken(config.TokenValidator, h)

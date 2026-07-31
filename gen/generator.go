@@ -105,7 +105,7 @@ func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string) ([]too
 			if op.operation == nil {
 				continue
 			}
-			td := buildToolDef(apiPath, op.method, op.operation)
+			td := buildToolDef(doc, apiPath, op.method, op.operation)
 			if seen[td.Name] {
 				return nil, errors.Newf("重复的 tool 名 %q(path=%s method=%s),命名规则需调整", td.Name, origPath, op.method)
 			}
@@ -133,7 +133,8 @@ func orderedOperations(item spec.PathItem) []opPair {
 }
 
 // buildToolDef 由单个 operation 构建 toolDef,展开 path/query/body 参数。
-func buildToolDef(apiPath, method string, op *spec.Operation) toolDef {
+// root 为已 ExpandSpec 的 swagger 文档,供解析深层未内联的自引用 $ref(环检测截断处)。
+func buildToolDef(root *spec.Swagger, apiPath, method string, op *spec.Operation) toolDef {
 	td := toolDef{
 		Name:   toolName(apiPath, method),
 		Method: method,
@@ -142,7 +143,7 @@ func buildToolDef(apiPath, method string, op *spec.Operation) toolDef {
 	}
 	for _, p := range op.Parameters {
 		if p.In == "body" {
-			td.Params = append(td.Params, expandBody(p)...)
+			td.Params = append(td.Params, expandBody(root, p)...)
 			continue
 		}
 		pd, ok := buildParamDef(p)
@@ -169,7 +170,7 @@ func buildParamDef(p spec.Parameter) (paramDef, bool) {
 
 // expandBody 把 body 参数(经 ExpandSpec 已内联的)顶层 properties 展开为多个 in=body 参数;
 // 嵌套 object/array 经 expandSchema 递归展开其关联结构体的字段。properties 为空时告警(罕见)。
-func expandBody(p spec.Parameter) []paramDef {
+func expandBody(root *spec.Swagger, p spec.Parameter) []paramDef {
 	if p.Schema == nil || len(p.Schema.Properties) == 0 {
 		log.Printf("[gen-mcp-tools] body 参数 %q 无可展开 properties,跳过", p.Name)
 		return nil
@@ -180,7 +181,7 @@ func expandBody(p spec.Parameter) []paramDef {
 	}
 	out := make([]paramDef, 0, len(p.Schema.Properties))
 	for _, pp := range orderedProps(p.Schema.Properties) {
-		out = append(out, expandSchema(pp.name, pp.schema, required[pp.name], 0))
+		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], 0))
 	}
 	return out
 }
@@ -192,8 +193,12 @@ func expandBody(p spec.Parameter) []paramDef {
 //     元素为标量 → Type=array 且 Properties 置空;无 Items → 标量回退。
 //   - 标量:沿用 mapType,Properties 置空。
 //
+// ExpandSpec 对自引用结构(如 contracts.ProductAttribute 引用自身)在深层位置会保留 $ref 不内联
+// (环检测截断),入口先 resolveSchemaRef 解析为目标 schema 再展开;递归靠 maxBodySchemaDepth 截断。
 // name 为字段名,in 固定为 body;depth 为当前嵌套深度(顶层字段从 0 起)。
-func expandSchema(name string, s spec.Schema, required bool, depth int) paramDef {
+func expandSchema(root *spec.Swagger, name string, s spec.Schema, required bool, depth int) paramDef {
+	// 解析未内联的 $ref(深层自引用环检测截断处),拿到真实 schema 再继续。
+	s = resolveSchemaRef(root, s)
 	t := schemaType(s)
 	desc := strings.TrimSpace(s.Description)
 
@@ -217,12 +222,17 @@ func expandSchema(name string, s spec.Schema, required bool, depth int) paramDef
 			Type:       "object",
 			Desc:       desc,
 			Required:   required,
-			Properties: expandObjectProps(s, depth),
+			Properties: expandObjectProps(root, s, depth),
 		}
 	case "array":
 		item, ok := arrayItemSchema(s)
-		if !ok || schemaType(item) != "object" {
-			// 标量数组(或无可解的 items):不展开,沿用 array 类型。
+		if !ok {
+			// 无可解的 items:沿用 array 类型,不展开。
+			return paramDef{Name: name, In: "body", Type: "array", Desc: desc, Required: required}
+		}
+		item = resolveSchemaRef(root, item)
+		if schemaType(item) != "object" {
+			// 标量数组:不展开,沿用 array 类型。
 			return paramDef{Name: name, In: "body", Type: "array", Desc: desc, Required: required}
 		}
 		// object 数组:展开元素结构体的字段,Properties 即元素结构(语义:每个元素长这样)。
@@ -232,7 +242,7 @@ func expandSchema(name string, s spec.Schema, required bool, depth int) paramDef
 			Type:       "array",
 			Desc:       desc,
 			Required:   required,
-			Properties: expandObjectProps(item, depth),
+			Properties: expandObjectProps(root, item, depth),
 		}
 	default:
 		// 标量(含无 type 兜底):mapType 会把未知归一为 object。
@@ -240,9 +250,23 @@ func expandSchema(name string, s spec.Schema, required bool, depth int) paramDef
 	}
 }
 
+// resolveSchemaRef 若 s 携带未内联的 $ref(ExpandSpec 对自引用环截断时保留),则解析为目标 schema 返回;
+// 否则原样返回 s。解析失败(罕见,如外部 ref)告警并回退到原 s。
+func resolveSchemaRef(root *spec.Swagger, s spec.Schema) spec.Schema {
+	if s.Ref.GetURL() == nil {
+		return s
+	}
+	resolved, err := spec.ResolveRef(root, &s.Ref)
+	if err != nil || resolved == nil {
+		log.Printf("[gen-mcp-tools] 解析 $ref %q 失败: %v", s.Ref.String(), err)
+		return s
+	}
+	return *resolved
+}
+
 // expandObjectProps 展开 schema 的顶层 properties 为 paramDef 列表,带 Required 标记。
 // schema 无 properties(空 object 定义)时返回 nil。
-func expandObjectProps(s spec.Schema, depth int) []paramDef {
+func expandObjectProps(root *spec.Swagger, s spec.Schema, depth int) []paramDef {
 	if len(s.Properties) == 0 {
 		return nil
 	}
@@ -252,7 +276,7 @@ func expandObjectProps(s spec.Schema, depth int) []paramDef {
 	}
 	out := make([]paramDef, 0, len(s.Properties))
 	for _, pp := range orderedProps(s.Properties) {
-		out = append(out, expandSchema(pp.name, pp.schema, required[pp.name], depth+1))
+		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], depth+1))
 	}
 	return out
 }

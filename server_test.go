@@ -69,8 +69,10 @@ func TestInputSchema_NestedProperties(t *testing.T) {
 				{Name: "color", In: "body", Type: "string"},
 				{Name: "size", In: "body", Type: "integer", Required: true},
 			}},
-			{Name: "rows", In: "body", Type: "array", Desc: "行", Properties: []ParamSpec{ // array-of-object
-				{Name: "sku", In: "body", Type: "string", Required: true},
+			{Name: "rows", In: "body", Type: "array", Desc: "行", Items: &ParamSpec{ // array-of-object:元素结构走 items
+				Name: "", In: "body", Type: "object", Properties: []ParamSpec{
+					{Name: "sku", In: "body", Type: "string", Required: true},
+				},
 			}},
 		},
 	}
@@ -93,14 +95,14 @@ func TestInputSchema_NestedProperties(t *testing.T) {
 	if !strings.Contains(got, `"size":{"type":"integer"`) {
 		t.Errorf("嵌套字段 size 缺失,got: %s", got)
 	}
-	// array-of-object:rows.properties.sku
-	if !strings.Contains(got, `"rows":{"type":"array"`) {
-		t.Errorf("rows 应为 array,got: %s", got)
+	// array-of-object:rows.items.properties.sku(元素结构在 items 下,对齐 JSON Schema)
+	if !strings.Contains(got, `"rows":{"type":"array","description":"行","items":{"type":"object","properties":{"sku"`) {
+		t.Errorf("rows 元素结构应在 items.properties 下,got: %s", got)
 	}
 	if !strings.Contains(got, `"sku":{"type":"string"`) {
 		t.Errorf("array 元素字段 sku 缺失,got: %s", got)
 	}
-	// 标量数组 tags 不应带 properties
+	// 标量数组 tags 不应带 properties,也不应带 items(无元素结构)
 	if strings.Contains(got, `"tags":{"type":"array","properties"`) {
 		t.Errorf("标量数组 tags 不应带 properties,got: %s", got)
 	}
@@ -116,8 +118,10 @@ func TestRegisterGeneratedTools_NestedSchema(t *testing.T) {
 			{Name: "attrs", In: "body", Type: "object", Properties: []ParamSpec{
 				{Name: "color", In: "body", Type: "string"},
 			}},
-			{Name: "rows", In: "body", Type: "array", Properties: []ParamSpec{ // array-of-object
-				{Name: "sku", In: "body", Type: "string", Required: true},
+			{Name: "rows", In: "body", Type: "array", Items: &ParamSpec{ // array-of-object:元素结构走 items
+				Name: "", In: "body", Type: "object", Properties: []ParamSpec{
+					{Name: "sku", In: "body", Type: "string", Required: true},
+				},
 			}},
 		},
 	}}
@@ -155,5 +159,10 @@ func TestRegisterGeneratedTools_NestedSchema(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("ListTools 返回的 inputSchema 缺少 %q,got: %s", want, got)
 		}
+	}
+	// 规范合规:array 元素结构应在 items 下(而非 properties),经 SDK 往返后仍保留。
+	// SDK 可能重排字段顺序,故只断言 rows 含 items 关键字。
+	if !strings.Contains(got, `"rows":{"items":`) {
+		t.Errorf("array 元素结构应通过 items 表达,got: %s", got)
 	}
 }

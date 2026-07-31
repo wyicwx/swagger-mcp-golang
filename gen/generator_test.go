@@ -169,6 +169,77 @@ func TestRun(t *testing.T) {
 	}
 }
 
+// TestRun_SelfReferencingArrayItems 验证深层自引用的 array-of-object 也能展开 Properties:
+// ExpandSpec 对自引用结构(如 ProductAttribute 含 array<ProductAttribute>)在深层位置保留 $ref
+// 不内联(环检测截断),生成器须解析该 $ref 再展开,而非降级为裸 array。
+// 递归靠 maxBodySchemaDepth 截断,不会无限展开。
+func TestRun_SelfReferencingArrayItems(t *testing.T) {
+	const sw = `{
+  "swagger": "2.0",
+  "info": {"title": "t", "version": "1"},
+  "paths": {
+    "/web/products/categories": {
+      "post": {
+        "summary": "创建商品类目",
+        "parameters": [{"name": "request", "in": "body", "required": true,
+          "schema": {"$ref": "#/definitions/requests.CreateProductCategoryRequest"}}]
+      }
+    }
+  },
+  "definitions": {
+    "requests.CreateProductCategoryRequest": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "attributes": {"type": "array", "items": {"$ref": "#/definitions/contracts.ProductAttribute"}}
+      }
+    },
+    "contracts.ProductAttribute": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "properties": {"type": "array", "items": {"$ref": "#/definitions/contracts.ProductAttribute"}}
+      }
+    }
+  }
+}`
+	dir := t.TempDir()
+	swaggerPath := filepath.Join(dir, "swagger.json")
+	outPath := filepath.Join(dir, "out.go")
+	if err := os.WriteFile(swaggerPath, []byte(sw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+		t.Fatalf("Run 失败: %v", err)
+	}
+	s, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(s)
+
+	// 顶层 attributes 是 array-of-object,元素结构挂在 Items 下(对齐 JSON Schema items)。
+	if !strings.Contains(got, `Name: "attributes", In: "body", Type: "array"`) {
+		t.Error("attributes 应为 array 类型")
+	}
+	if !strings.Contains(got, `Name: "id", In: "body", Type: "string"`) {
+		t.Error("attributes 元素结构应含 id 字段")
+	}
+	if !strings.Contains(got, `Name: "attributes", In: "body", Type: "array", Desc: "", Required: false, Items: &swaggerMcp.ParamSpec`) {
+		t.Error("attributes 的元素结构应通过 Items 表达(JSON Schema items)")
+	}
+	// 深层自引用的 properties 字段(也是 array-of-object)必须把元素结构放 Items 下,而非裸 array。
+	// 修复前:此处因 ExpandSpec 保留 $ref、生成器未解析,会降级为无 Items 的裸 array。
+	deepItemsMarker := `Name: "properties", In: "body", Type: "array", Desc: "", Required: false, Items: &swaggerMcp.ParamSpec`
+	if !strings.Contains(got, deepItemsMarker) {
+		t.Errorf("深层自引用 properties 字段应通过 Items 展开元素结构(解析 $ref),产物:\n%s", got)
+	}
+	// 深度上限截断:最深一层降级为 object + 「嵌套过深,已省略」。
+	if !strings.Contains(got, "嵌套过深,已省略") {
+		t.Error("深度超限应降级标注「嵌套过深,已省略」")
+	}
+}
+
 // TestRunDuplicateName 验证重名会被检测为错误(命名规则需调整的兜底)。
 func TestRunDuplicateName(t *testing.T) {
 	const dup = `{

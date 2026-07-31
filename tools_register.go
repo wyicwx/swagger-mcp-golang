@@ -24,15 +24,16 @@ type ToolSpec struct {
 
 // ParamSpec 描述 tool 的单个参数。
 type ParamSpec struct {
-	Name       string
-	In         string // path | query | body
-	Type       string // JSON Schema 类型
-	Desc       string
-	Required   bool
-	// Properties 描述嵌套结构体的字段,仅当 Type 为 object 或 array(元素为 object)时非空。
-	// 标量参数(path/query 及标量 body 字段)恒为 nil。
-	// 生成器据 swagger 的关联结构体递归展开填充,深度受 maxBodySchemaDepth 限制,越界降级。
+	Name     string
+	In       string // path | query | body
+	Type     string // JSON Schema 类型
+	Desc     string
+	Required bool
+	// Properties 描述 object 的字段,仅当 Type 为 object 时非空(对齐 JSON Schema properties)。
 	Properties []ParamSpec
+	// Items 描述 array 的单个元素结构,仅当 Type 为 array 时非空(对齐 JSON Schema items)。
+	// 元素为 object 时,该 ParamSpec 的 Type=object 且带 Properties;元素为标量时为标量 ParamSpec。
+	Items *ParamSpec
 }
 
 // visibleTools 应用 ToolFilter,返回最终要注册到 server 的工具集。
@@ -97,8 +98,10 @@ type toolInputSchema struct {
 type toolInputProp struct {
 	Type        string                   `json:"type"`
 	Description string                   `json:"description,omitempty"`
-	// Properties 描述 object/array 的嵌套结构,与 ParamSpec.Properties 同构,递归渲染。
+	// Properties 描述 object 的字段(对齐 JSON Schema properties);array 不用此字段。
 	Properties map[string]toolInputProp `json:"properties,omitempty"`
+	// Items 描述 array 的单个元素(对齐 JSON Schema items);object 不用此字段。
+	Items *toolInputProp `json:"items,omitempty"`
 }
 
 // inputSchema 把 Params 转为输入 JSON Schema(object + required)。
@@ -114,7 +117,8 @@ func (ts ToolSpec) inputSchema() toolInputSchema {
 	return toolInputSchema{Type: "object", Properties: props, Required: required}
 }
 
-// toInputProp 把单个 ParamSpec 转为 toolInputProp,递归展开 Properties 为嵌套 JSON Schema。
+// toInputProp 把单个 ParamSpec 转为 toolInputProp,递归渲染嵌套 JSON Schema:
+// object → properties;array → items;标量 → 仅 type/desc。严格对齐 JSON Schema 规范。
 func toInputProp(p ParamSpec) toolInputProp {
 	prop := toolInputProp{Type: p.Type, Description: p.Desc}
 	if len(p.Properties) > 0 {
@@ -122,6 +126,10 @@ func toInputProp(p ParamSpec) toolInputProp {
 		for _, sub := range p.Properties {
 			prop.Properties[sub.Name] = toInputProp(sub)
 		}
+	}
+	if p.Items != nil {
+		item := toInputProp(*p.Items)
+		prop.Items = &item
 	}
 	return prop
 }

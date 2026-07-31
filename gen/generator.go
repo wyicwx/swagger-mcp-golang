@@ -30,14 +30,15 @@ type toolDef struct {
 
 // paramDef 描述单个参数,渲染成 mcp.paramSpec 字面量。
 type paramDef struct {
-	Name       string
-	In         string // path | query | body
-	Type       string // JSON Schema 类型
-	Desc       string
-	Required   bool
-	// Properties 描述嵌套结构体的字段,仅当 Type 为 object 或 array(元素为 object)时非空。
-	// 标量参数恒为 nil;与 ParamSpec.Properties 对齐(生成器与运行时共享契约)。
+	Name     string
+	In       string // path | query | body
+	Type     string // JSON Schema 类型
+	Desc     string
+	Required bool
+	// Properties 描述 object 的字段,仅当 Type 为 object 时非空(对齐 JSON Schema properties)。
 	Properties []paramDef
+	// Items 描述 array 的单个元素结构,仅当 Type 为 array 时非空(对齐 JSON Schema items)。
+	Items *paramDef
 }
 
 // maxBodySchemaDepth 是 body 嵌套结构体的最大展开深度。ExpandSpec 已把 $ref 内联,
@@ -230,19 +231,16 @@ func expandSchema(root *spec.Swagger, name string, s spec.Schema, required bool,
 			// 无可解的 items:沿用 array 类型,不展开。
 			return paramDef{Name: name, In: "body", Type: "array", Desc: desc, Required: required}
 		}
-		item = resolveSchemaRef(root, item)
-		if schemaType(item) != "object" {
-			// 标量数组:不展开,沿用 array 类型。
-			return paramDef{Name: name, In: "body", Type: "array", Desc: desc, Required: required}
-		}
-		// object 数组:展开元素结构体的字段,Properties 即元素结构(语义:每个元素长这样)。
+		// 元素 schema(可能带未内联的自引用 $ref,先解析)。展开为元素的 paramDef,挂在 Items 上,
+		// 对齐 JSON Schema:array 的元素结构用 items 描述,而非 properties。
+		itemDef := expandSchema(root, "", resolveSchemaRef(root, item), false, depth)
 		return paramDef{
-			Name:       name,
-			In:         "body",
-			Type:       "array",
-			Desc:       desc,
-			Required:   required,
-			Properties: expandObjectProps(root, item, depth),
+			Name:     name,
+			In:       "body",
+			Type:     "array",
+			Desc:     desc,
+			Required: required,
+			Items:    &itemDef,
 		}
 	default:
 		// 标量(含无 type 兜底):mapType 会把未知归一为 object。
@@ -474,17 +472,24 @@ var GeneratedTools = []swaggerMcp.ToolSpec{
 }
 `
 
-// paramTplText 渲染单个 ParamSpec 字面量,Properties 递归自引用本模板。
-// 元素间的逗号由调用处的 range 追加;嵌套 Properties 的子元素同样以逗号结尾。
-// 缩进交由 go/format 归一,此处只保证括号配对与逗号分隔合法。
-const paramTplText = `{Name: {{.Name | q}}, In: {{.In | q}}, Type: {{.Type | q}}, Desc: {{.Desc | q}}, Required: {{.Required}}{{if .Properties}}, Properties: []swaggerMcp.ParamSpec{
+// paramFields 渲染 ParamSpec 的字段列表(无外层花括号),供 param(值字面量)与 Items(指针字面量)
+// 共用。Properties 子元素是值字面量(用 param),Items 是单元素指针字面量(用 paramFields 套 &ParamSpec{})。
+// 元素间逗号由调用处的 range 追加;缩进交由 go/format 归一。
+const paramFieldsText = `Name: {{.Name | q}}, In: {{.In | q}}, Type: {{.Type | q}}, Desc: {{.Desc | q}}, Required: {{.Required}}{{if .Properties}}, Properties: []swaggerMcp.ParamSpec{
 {{- range .Properties}}
 {{template "param" .}},
 {{- end}}
-}{{end}}}`
+}{{end}}{{if .Items}}, Items: &swaggerMcp.ParamSpec{ {{- template "paramFields" .Items}} }{{end}}`
+
+// paramTplText 渲染单个 ParamSpec 值字面量(带外层花括号),用于 Params 顶层与 Properties 子元素。
+// 注意:{ 必须与首字段(Name:)同行——Go parser 不接受省略类型名的字面量在 { 后立即换行,
+// 故 { 紧贴 paramFields 的首字段,不插入换行;内部 Properties/Items 的换行由 paramFields 自行控制。
+// 字面量花括号用 {{"{"}} 渲染,避免与模板界定符 {{ }} 冲突。
+const paramTplText = `{{"{"}}{{template "paramFields" .}}{{"}"}}`
 
 var toolsTemplate = template.Must(template.New("tools").Funcs(template.FuncMap{
 	"q": strconv.Quote,
 }).Parse(toolsTemplateText))
 
 var _ = template.Must(toolsTemplate.New("param").Parse(paramTplText))
+var _ = template.Must(toolsTemplate.New("paramFields").Parse(paramFieldsText))

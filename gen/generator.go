@@ -30,12 +30,19 @@ type toolDef struct {
 
 // paramDef 描述单个参数,渲染成 mcp.paramSpec 字面量。
 type paramDef struct {
-	Name     string
-	In       string // path | query | body
-	Type     string // JSON Schema 类型
-	Desc     string
-	Required bool
+	Name       string
+	In         string // path | query | body
+	Type       string // JSON Schema 类型
+	Desc       string
+	Required   bool
+	// Properties 描述嵌套结构体的字段,仅当 Type 为 object 或 array(元素为 object)时非空。
+	// 标量参数恒为 nil;与 ParamSpec.Properties 对齐(生成器与运行时共享契约)。
+	Properties []paramDef
 }
+
+// maxBodySchemaDepth 是 body 嵌套结构体的最大展开深度。ExpandSpec 已把 $ref 内联,
+// 生成期无法再靠 ref 路径去重,故用固定深度上限兜底自引用(树形/链表)导致的无限递归。
+const maxBodySchemaDepth = 3
 
 // Run 解析 swaggerPath 的 Swagger 2.0 文档,生成 MCP tool 声明到 outPath。
 // 路径前缀 /web/* 映射到 /api/v1/*(MCP 透传走 API 路由),tool 名据 path+method 启发式推导。
@@ -161,7 +168,7 @@ func buildParamDef(p spec.Parameter) (paramDef, bool) {
 }
 
 // expandBody 把 body 参数(经 ExpandSpec 已内联的)顶层 properties 展开为多个 in=body 参数;
-// 嵌套 object/array 降级为不透明类型,desc 标注。properties 为空时告警(罕见)。
+// 嵌套 object/array 经 expandSchema 递归展开其关联结构体的字段。properties 为空时告警(罕见)。
 func expandBody(p spec.Parameter) []paramDef {
 	if p.Schema == nil || len(p.Schema.Properties) == 0 {
 		log.Printf("[gen-mcp-tools] body 参数 %q 无可展开 properties,跳过", p.Name)
@@ -173,15 +180,105 @@ func expandBody(p spec.Parameter) []paramDef {
 	}
 	out := make([]paramDef, 0, len(p.Schema.Properties))
 	for _, pp := range orderedProps(p.Schema.Properties) {
-		out = append(out, paramDef{
-			Name:     pp.name,
-			In:       "body",
-			Type:     mapType(schemaType(pp.schema), ""),
-			Desc:     bodyFieldDesc(pp.schema),
-			Required: required[pp.name],
-		})
+		out = append(out, expandSchema(pp.name, pp.schema, required[pp.name], 0))
 	}
 	return out
+}
+
+// expandSchema 把单个 schema 字段递归展开为 paramDef,深度受 maxBodySchemaDepth 限制:
+//   - 越界:降级为不透明 object,desc 追加"(嵌套过深,已省略)",Properties 置空。
+//   - object:Type=object,递归展开自身 properties 为 Properties。
+//   - array:解 Items 取元素 schema;元素为 object → Type=array 且 Properties 描述元素结构,
+//     元素为标量 → Type=array 且 Properties 置空;无 Items → 标量回退。
+//   - 标量:沿用 mapType,Properties 置空。
+//
+// name 为字段名,in 固定为 body;depth 为当前嵌套深度(顶层字段从 0 起)。
+func expandSchema(name string, s spec.Schema, required bool, depth int) paramDef {
+	t := schemaType(s)
+	desc := strings.TrimSpace(s.Description)
+
+	// 深度上限兜底:越界的 object/array 降级为不透明类型,不再递归。
+	if depth >= maxBodySchemaDepth && (t == "object" || t == "array") {
+		return paramDef{
+			Name:       name,
+			In:         "body",
+			Type:       "object",
+			Desc:       deepFieldDesc(desc),
+			Required:   required,
+			Properties: nil,
+		}
+	}
+
+	switch t {
+	case "object":
+		return paramDef{
+			Name:       name,
+			In:         "body",
+			Type:       "object",
+			Desc:       desc,
+			Required:   required,
+			Properties: expandObjectProps(s, depth),
+		}
+	case "array":
+		item, ok := arrayItemSchema(s)
+		if !ok || schemaType(item) != "object" {
+			// 标量数组(或无可解的 items):不展开,沿用 array 类型。
+			return paramDef{Name: name, In: "body", Type: "array", Desc: desc, Required: required}
+		}
+		// object 数组:展开元素结构体的字段,Properties 即元素结构(语义:每个元素长这样)。
+		return paramDef{
+			Name:       name,
+			In:         "body",
+			Type:       "array",
+			Desc:       desc,
+			Required:   required,
+			Properties: expandObjectProps(item, depth),
+		}
+	default:
+		// 标量(含无 type 兜底):mapType 会把未知归一为 object。
+		return paramDef{Name: name, In: "body", Type: mapType(t, ""), Desc: desc, Required: required}
+	}
+}
+
+// expandObjectProps 展开 schema 的顶层 properties 为 paramDef 列表,带 Required 标记。
+// schema 无 properties(空 object 定义)时返回 nil。
+func expandObjectProps(s spec.Schema, depth int) []paramDef {
+	if len(s.Properties) == 0 {
+		return nil
+	}
+	required := make(map[string]bool, len(s.Required))
+	for _, r := range s.Required {
+		required[r] = true
+	}
+	out := make([]paramDef, 0, len(s.Properties))
+	for _, pp := range orderedProps(s.Properties) {
+		out = append(out, expandSchema(pp.name, pp.schema, required[pp.name], depth+1))
+	}
+	return out
+}
+
+// arrayItemSchema 取数组 schema 的元素 schema(Items 是 *SchemaOrArray,可能单元素或并列多元素)。
+// 单元素存于 Schema 指针;tuple(并列多 schema)存于 Schemas 切片,取首个作代表。
+// 无 Items 返回 (零值, false)。
+func arrayItemSchema(s spec.Schema) (spec.Schema, bool) {
+	if s.Items == nil {
+		return spec.Schema{}, false
+	}
+	if s.Items.Schema != nil {
+		return *s.Items.Schema, true
+	}
+	if len(s.Items.Schemas) > 0 {
+		return s.Items.Schemas[0], true
+	}
+	return spec.Schema{}, false
+}
+
+// deepFieldDesc 构造深度越界字段的描述。
+func deepFieldDesc(desc string) string {
+	if desc == "" {
+		return "嵌套过深,已省略"
+	}
+	return desc + "(嵌套过深,已省略)"
 }
 
 type propPair struct {
@@ -209,19 +306,6 @@ func schemaType(s spec.Schema) string {
 		return s.Type[0]
 	}
 	return ""
-}
-
-// bodyFieldDesc 构造 body 字段描述,嵌套类型标注提示。
-func bodyFieldDesc(s spec.Schema) string {
-	t := schemaType(s)
-	d := strings.TrimSpace(s.Description)
-	if t == "object" || t == "array" || t == "" {
-		if d == "" {
-			return "嵌套对象"
-		}
-		return d + "(嵌套对象)"
-	}
-	return d
 }
 
 // mapType 把 swagger 类型(含 format)映射为 JSON Schema 类型。
@@ -357,7 +441,7 @@ var GeneratedTools = []swaggerMcp.ToolSpec{
 		{{- if .Params}}
 		Params: []swaggerMcp.ParamSpec{
 			{{- range .Params}}
-			{Name: {{.Name | q}}, In: {{.In | q}}, Type: {{.Type | q}}, Desc: {{.Desc | q}}, Required: {{.Required}}},
+			{{template "param" .}},
 			{{- end}}
 		},
 		{{- end}}
@@ -366,6 +450,17 @@ var GeneratedTools = []swaggerMcp.ToolSpec{
 }
 `
 
+// paramTplText 渲染单个 ParamSpec 字面量,Properties 递归自引用本模板。
+// 元素间的逗号由调用处的 range 追加;嵌套 Properties 的子元素同样以逗号结尾。
+// 缩进交由 go/format 归一,此处只保证括号配对与逗号分隔合法。
+const paramTplText = `{Name: {{.Name | q}}, In: {{.In | q}}, Type: {{.Type | q}}, Desc: {{.Desc | q}}, Required: {{.Required}}{{if .Properties}}, Properties: []swaggerMcp.ParamSpec{
+{{- range .Properties}}
+{{template "param" .}},
+{{- end}}
+}{{end}}}`
+
 var toolsTemplate = template.Must(template.New("tools").Funcs(template.FuncMap{
 	"q": strconv.Quote,
 }).Parse(toolsTemplateText))
+
+var _ = template.Must(toolsTemplate.New("param").Parse(paramTplText))

@@ -7,7 +7,8 @@ import (
 	"testing"
 )
 
-// fixtureSwagger 覆盖:collection GET、path 参数 GET/DELETE、动作词末段、嵌套集合 GET、body 展开。
+// fixtureSwagger 覆盖:collection GET、path 参数 GET/DELETE、动作词末段、嵌套集合 GET、body 展开
+// (含嵌套 object、array-of-object 递归展开、深度上限兜底)。
 const fixtureSwagger = `{
   "swagger": "2.0",
   "info": {"title": "test", "version": "1.0"},
@@ -47,7 +48,30 @@ const fixtureSwagger = `{
         "name":  {"type": "string", "description": "名称"},
         "price": {"type": "number"},
         "tags":  {"type": "array", "items": {"type": "string"}, "description": "标签"},
-        "attrs": {"type": "object", "description": "属性"}
+        "attrs": {"type": "object", "description": "属性", "properties": {
+          "color": {"type": "string", "description": "颜色"},
+          "size":  {"type": "integer"}
+        }},
+        "rows":  {"type": "array", "description": "行", "items": {"$ref": "#/definitions/Row"}},
+        "meta":  {"$ref": "#/definitions/Meta"}
+      }
+    },
+    "Row": {
+      "type": "object",
+      "required": ["sku"],
+      "properties": {
+        "sku": {"type": "string"},
+        "qty": {"type": "integer"}
+      }
+    },
+    "Meta": {
+      "type": "object",
+      "properties": {
+        "deep": {"type": "object", "properties": {
+          "deeper": {"type": "object", "properties": {
+            "deepest": {"type": "object", "properties": {"leaf": {"type": "string"}}}
+          }}
+        }}
       }
     }
   }
@@ -95,17 +119,39 @@ func TestRun(t *testing.T) {
 		}
 	}
 
-	// body 展开:顶层标量字段 + required;嵌套标注
+	// body 展开:顶层标量字段 + required;嵌套 object / array-of-object 递归展开;
+	// 深度上限兜底;标量数组不展开。
+	// maxBodySchemaDepth=3:meta(depth0) -> deep(1) -> deeper(2) -> deepest(3 触发降级),
+	// 故 leaf(depth4)不出现,deepest 处降级标注。
 	bodyChecks := map[string]bool{
-		`Name: "name", In: "body"`:  true,
+		`Name: "name", In: "body"`:  true, // 顶层标量 + required
 		`Name: "price", In: "body"`: true,
-		`"标签(嵌套对象)"`:                true, // array 降级标注
-		`"属性(嵌套对象)"`:                true, // object 降级标注
+		`Name: "tags", In: "body"`:  true, // 标量数组:Type=array,无 Properties
+		`Name: "color", In: "body"`: true, // 嵌套 object attrs 的字段
+		`Name: "size", In: "body"`:  true,
+		`Name: "sku", In: "body"`:   true, // array-of-object rows 的元素字段(Required 透传)
+		`Name: "qty", In: "body"`:   true,
+		`Name: "deep", In: "body"`:  true, // depth1 仍展开
+		`Name: "deeper", In: "body"`: true, // depth2 仍展开
+		`嵌套过深,已省略`:                 true, // depth3 的 deepest 降级标注
 	}
 	for want := range bodyChecks {
 		if !strings.Contains(s, want) {
 			t.Errorf("body 展开缺失 %q", want)
 		}
+	}
+	// 深度超限:leaf(depth4)不应被展开。
+	if strings.Contains(s, `Name: "leaf"`) {
+		t.Error("深度超限:leaf 不应展开")
+	}
+
+	// array-of-object 的元素结构应挂在 rows 的 Properties 下:rows 是 array,带 Properties 含 sku/qty。
+	if !strings.Contains(s, `Name: "rows", In: "body", Type: "array"`) {
+		t.Error("rows 应为 array 类型并展开元素结构")
+	}
+	// 标量数组 tags 不应带 Properties(无嵌套结构)。
+	if strings.Contains(s, `Name: "tags", In: "body", Type: "array", Desc: "标签", Required: false, Properties`) {
+		t.Error("标量数组 tags 不应展开 Properties")
 	}
 
 	// 生成头

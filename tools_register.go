@@ -24,11 +24,15 @@ type ToolSpec struct {
 
 // ParamSpec 描述 tool 的单个参数。
 type ParamSpec struct {
-	Name     string
-	In       string // path | query | body
-	Type     string // JSON Schema 类型
-	Desc     string
-	Required bool
+	Name       string
+	In         string // path | query | body
+	Type       string // JSON Schema 类型
+	Desc       string
+	Required   bool
+	// Properties 描述嵌套结构体的字段,仅当 Type 为 object 或 array(元素为 object)时非空。
+	// 标量参数(path/query 及标量 body 字段)恒为 nil。
+	// 生成器据 swagger 的关联结构体递归展开填充,深度受 maxBodySchemaDepth 限制,越界降级。
+	Properties []ParamSpec
 }
 
 // visibleTools 应用 ToolFilter,返回最终要注册到 server 的工具集。
@@ -91,8 +95,10 @@ type toolInputSchema struct {
 }
 
 type toolInputProp struct {
-	Type        string `json:"type"`
-	Description string `json:"description,omitempty"`
+	Type        string                   `json:"type"`
+	Description string                   `json:"description,omitempty"`
+	// Properties 描述 object/array 的嵌套结构,与 ParamSpec.Properties 同构,递归渲染。
+	Properties map[string]toolInputProp `json:"properties,omitempty"`
 }
 
 // inputSchema 把 Params 转为输入 JSON Schema(object + required)。
@@ -100,12 +106,24 @@ func (ts ToolSpec) inputSchema() toolInputSchema {
 	props := make(map[string]toolInputProp, len(ts.Params))
 	var required []string
 	for _, p := range ts.Params {
-		props[p.Name] = toolInputProp{Type: p.Type, Description: p.Desc}
+		props[p.Name] = toInputProp(p)
 		if p.Required {
 			required = append(required, p.Name)
 		}
 	}
 	return toolInputSchema{Type: "object", Properties: props, Required: required}
+}
+
+// toInputProp 把单个 ParamSpec 转为 toolInputProp,递归展开 Properties 为嵌套 JSON Schema。
+func toInputProp(p ParamSpec) toolInputProp {
+	prop := toolInputProp{Type: p.Type, Description: p.Desc}
+	if len(p.Properties) > 0 {
+		prop.Properties = make(map[string]toolInputProp, len(p.Properties))
+		for _, sub := range p.Properties {
+			prop.Properties[sub.Name] = toInputProp(sub)
+		}
+	}
+	return prop
 }
 
 // handler 返回通用透传 handler:闭包捕获 baseURL 与响应处理 handle,从 Arguments 取参 → 填 path

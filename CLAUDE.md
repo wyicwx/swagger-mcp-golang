@@ -65,6 +65,8 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 
 `ToolSpec.handler` 是所有 tool 共用的闭包:从 MCP `Arguments` 取参,按 `ParamSpec.In`(`path`/`query`/`body`)分别填 `{name}` 占位 / 拼 query string / 聚 body,委托 `callBackend` → `forward`。注意无 body 参数时传 `untyped nil`,避免 forward 把持有 map 类型的 nil interface 误判为非 nil 而发送空请求体。
 
+`ParamSpec.Properties`(`[]ParamSpec`,与 `gen` 的 `paramDef.Properties` 对齐)描述嵌套结构体字段:`object` 字段带自身 properties,`array` 字段(元素为 object)带元素结构;标量参数恒为 nil。生成器据 swagger 关联结构体递归展开,深度受 `gen.maxBodySchemaDepth`(=3)上限兜底,越界降级为不透明 `object` 并在 desc 标注「嵌套过深,已省略」(ExpandSpec 已把 `$ref` 内联,生成期无法靠 ref 路径去重,故用固定深度防自引用无限递归)。`inputSchema()`(`tools_register.go`)递归渲染为嵌套 JSON Schema 供 LLM 构造嵌套请求体;handler 无需感知嵌套--body 参数值(含嵌套 map/slice)原样聚进请求体透传,后端照常解析。
+
 后端响应的处理抽成 `Config.ResponseHandler`(`config.go`,与 `TokenValidator`/`ToolFilter` 同构的注入钩子):forward 读完后端响应体,把 `(body, statusCode)` 交给该钩子,返回 `(text, ok)`——`ok=true` 回传正常文本结果,`ok=false` 回传 `IsError` 结果(让 LLM 自我纠正,而非 protocol error);HTTP 层面出错(构造/发送请求、读响应体)才返回 Go error。`ResponseHandler == nil` 时用 `DefaultResponseHandler`(沿用 `backendResponse` 的 `{success,code,message,data}` 默认结构,向后兼容)。钩子随 Config → `newServerWithTools` → `registerGeneratedTools` → `handler` 闭包 → `callBackend` 一路透传。
 
 ### 自定义工具的注册分流(`tools_register.go`)

@@ -106,6 +106,10 @@ func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string) ([]too
 			if op.operation == nil {
 				continue
 			}
+			if hasFormDataParam(op.operation) {
+				log.Printf("[gen-mcp-tools] 跳过 multipart/formData 接口 path=%q method=%q: 当前生成器不支持 formData 文件上传参数", apiPath, op.method)
+				continue
+			}
 			td := buildToolDef(doc, apiPath, op.method, op.operation)
 			if seen[td.Name] {
 				return nil, errors.Newf("重复的 tool 名 %q(path=%s method=%s),命名规则需调整", td.Name, origPath, op.method)
@@ -131,6 +135,17 @@ func orderedOperations(item spec.PathItem) []opPair {
 		{"PATCH", item.Patch},
 		{"DELETE", item.Delete},
 	}
+}
+
+// hasFormDataParam 判断 operation 是否包含 Swagger 2.0 的 formData 参数。
+// 当前运行期只支持 JSON 透传,含 formData 的接口整条跳过,避免生成缺少文件入参的空壳 tool。
+func hasFormDataParam(op *spec.Operation) bool {
+	for _, p := range op.Parameters {
+		if p.In == "formData" {
+			return true
+		}
+	}
+	return false
 }
 
 // buildToolDef 由单个 operation 构建 toolDef,展开 path/query/body 参数。

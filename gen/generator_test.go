@@ -124,16 +124,16 @@ func TestRun(t *testing.T) {
 	// maxBodySchemaDepth=3:meta(depth0) -> deep(1) -> deeper(2) -> deepest(3 触发降级),
 	// 故 leaf(depth4)不出现,deepest 处降级标注。
 	bodyChecks := map[string]bool{
-		`Name: "name", In: "body"`:  true, // 顶层标量 + required
-		`Name: "price", In: "body"`: true,
-		`Name: "tags", In: "body"`:  true, // 标量数组:Type=array,无 Properties
-		`Name: "color", In: "body"`: true, // 嵌套 object attrs 的字段
-		`Name: "size", In: "body"`:  true,
-		`Name: "sku", In: "body"`:   true, // array-of-object rows 的元素字段(Required 透传)
-		`Name: "qty", In: "body"`:   true,
-		`Name: "deep", In: "body"`:  true, // depth1 仍展开
+		`Name: "name", In: "body"`:   true, // 顶层标量 + required
+		`Name: "price", In: "body"`:  true,
+		`Name: "tags", In: "body"`:   true, // 标量数组:Type=array,无 Properties
+		`Name: "color", In: "body"`:  true, // 嵌套 object attrs 的字段
+		`Name: "size", In: "body"`:   true,
+		`Name: "sku", In: "body"`:    true, // array-of-object rows 的元素字段(Required 透传)
+		`Name: "qty", In: "body"`:    true,
+		`Name: "deep", In: "body"`:   true, // depth1 仍展开
 		`Name: "deeper", In: "body"`: true, // depth2 仍展开
-		`嵌套过深,已省略`:                 true, // depth3 的 deepest 降级标注
+		`嵌套过深,已省略`:                   true, // depth3 的 deepest 降级标注
 	}
 	for want := range bodyChecks {
 		if !strings.Contains(s, want) {
@@ -240,7 +240,57 @@ func TestRun_SelfReferencingArrayItems(t *testing.T) {
 	}
 }
 
-// TestRunDuplicateName 验证重名会被检测为错误(命名规则需调整的兜底)。
+// TestRun_SkipsFormDataOperation 验证含 formData 的上传接口会整条跳过,
+// 避免生成缺少文件参数的空壳 tool。
+func TestRun_SkipsFormDataOperation(t *testing.T) {
+	const sw = `{
+  "swagger": "2.0",
+  "info": {"title": "t", "version": "1"},
+  "paths": {
+    "/web/products/import": {
+      "post": {
+        "summary": "导入商品",
+        "consumes": ["multipart/form-data"],
+        "parameters": [
+          {"name": "file", "in": "formData", "required": true, "type": "file", "description": "导入文件"},
+          {"name": "category_id", "in": "query", "type": "integer", "description": "类目 ID"}
+        ]
+      }
+    },
+    "/web/products": {
+      "get": {
+        "summary": "查询商品列表",
+        "parameters": [{"name": "page", "in": "query", "type": "integer"}]
+      }
+    }
+  }
+}`
+	dir := t.TempDir()
+	swaggerPath := filepath.Join(dir, "swagger.json")
+	outPath := filepath.Join(dir, "out.go")
+	if err := os.WriteFile(swaggerPath, []byte(sw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+		t.Fatalf("Run 失败: %v", err)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+
+	if strings.Contains(s, `products_import`) {
+		t.Fatalf("含 formData 文件参数的上传接口应整条跳过,避免生成缺少 file 的空壳 tool,产物:\n%s", s)
+	}
+	if strings.Contains(s, `Name: "file"`) || strings.Contains(s, `Name: "category_id"`) {
+		t.Fatalf("被跳过的上传接口不应残留任何参数,产物:\n%s", s)
+	}
+	if !strings.Contains(s, `products_list`) {
+		t.Fatalf("普通非 formData 接口不应受影响,产物:\n%s", s)
+	}
+}
+
 func TestRunDuplicateName(t *testing.T) {
 	const dup = `{
   "swagger": "2.0",

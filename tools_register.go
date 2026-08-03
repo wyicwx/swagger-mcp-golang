@@ -39,12 +39,12 @@ type ParamSpec struct {
 // visibleTools 应用 ToolFilter,返回最终要注册到 server 的工具集。
 // f 为 nil 或返回 nil 时原样返回 all(全量,向后兼容);返回空切片则全部不可见。
 // 抽成纯函数(不依赖 mcpsdk.Server)便于独立测试。
-func visibleTools(ctx context.Context, f ToolFilter, token string, all []ToolSpec) []ToolSpec {
+func visibleTools(ctx context.Context, f ToolFilter, user any, token string, all []ToolSpec) []ToolSpec {
 	if f == nil {
 		return all
 	}
 
-	if got := f(ctx, token, all); got != nil {
+	if got := f(ctx, user, token, all); got != nil {
 		return got
 	}
 
@@ -54,12 +54,12 @@ func visibleTools(ctx context.Context, f ToolFilter, token string, all []ToolSpe
 // visibleCustomTools 应用 CustomToolFilter,返回最终注册到 server 的自定义工具集。
 // f 为 nil 或返回 nil 时原样返回 all(全量,向后兼容);返回空切片则全部不可见。
 // 与 visibleTools 同构,抽成纯函数(不依赖 mcpsdk.Server)便于独立测试。
-func visibleCustomTools(ctx context.Context, f CustomToolFilter, token string, all []CustomTool) []CustomTool {
+func visibleCustomTools(ctx context.Context, f CustomToolFilter, user any, token string, all []CustomTool) []CustomTool {
 	if f == nil {
 		return all
 	}
 
-	if got := f(ctx, token, all); got != nil {
+	if got := f(ctx, user, token, all); got != nil {
 		return got
 	}
 

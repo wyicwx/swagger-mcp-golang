@@ -42,12 +42,14 @@ func HTTPHandler(config *Config) http.Handler {
 		customs := config.CustomTools
 
 		if config.ToolFilter != nil || config.CustomToolFilter != nil {
-			token := tokenFromContext(r.Context()) // requireToken 已注入
+			ctx := r.Context()             // requireToken 已注入 token 与 user
+			token := tokenFromContext(ctx)
+			user := userFromContext(ctx)
 			if config.ToolFilter != nil {
-				specs = visibleTools(r.Context(), config.ToolFilter, token, config.ToolsSpec)
+				specs = visibleTools(ctx, config.ToolFilter, user, token, config.ToolsSpec)
 			}
 			if config.CustomToolFilter != nil {
-				customs = visibleCustomTools(r.Context(), config.CustomToolFilter, token, config.CustomTools)
+				customs = visibleCustomTools(ctx, config.CustomToolFilter, user, token, config.CustomTools)
 			}
 		}
 

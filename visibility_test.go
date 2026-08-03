@@ -55,7 +55,7 @@ func toolNames(tools []*mcpsdk.Tool) map[string]bool {
 // 不同 token 的 session 看到不同子集;被藏工具 call 返回 unknown tool 错误。
 func TestHTTPHandler_PerClientVisibility(t *testing.T) {
 	// token "admin" 全开(nil);其他 token 只能看 products_get。
-	filter := ToolFilter(func(_ context.Context, token string, all []ToolSpec) []ToolSpec {
+	filter := ToolFilter(func(_ context.Context, _ any, token string, all []ToolSpec) []ToolSpec {
 		if token == "admin" {
 			return nil
 		}
@@ -68,7 +68,7 @@ func TestHTTPHandler_PerClientVisibility(t *testing.T) {
 		return out
 	})
 
-	alwaysOK := func(_ context.Context, _ string) error { return nil }
+	alwaysOK := func(_ context.Context, _ string) (any, error) { return nil, nil }
 	cfg := &Config{
 		Name:           "test",
 		Version:        "1.0",

@@ -57,24 +57,24 @@ func TestVisibleCustomTools(t *testing.T) {
 	all := fixtureCustomTools()
 
 	// nil filter:原样全量返回(向后兼容)。
-	if got := visibleCustomTools(ctx, nil, "any", all); len(got) != len(all) {
+	if got := visibleCustomTools(ctx, nil, nil, "any", all); len(got) != len(all) {
 		t.Fatalf("nil filter: got %d tools, want %d", len(got), len(all))
 	}
 
 	// 返回 nil:视为全量(向后兼容)。
-	keepNil := CustomToolFilter(func(_ context.Context, _ string, _ []CustomTool) []CustomTool { return nil })
-	if got := visibleCustomTools(ctx, keepNil, "any", all); len(got) != len(all) {
+	keepNil := CustomToolFilter(func(_ context.Context, _ any, _ string, _ []CustomTool) []CustomTool { return nil })
+	if got := visibleCustomTools(ctx, keepNil, nil, "any", all); len(got) != len(all) {
 		t.Fatalf("nil-return filter: got %d tools, want %d", len(got), len(all))
 	}
 
 	// 返回空切片:全部不可见。
-	keepNone := CustomToolFilter(func(_ context.Context, _ string, _ []CustomTool) []CustomTool { return []CustomTool{} })
-	if got := visibleCustomTools(ctx, keepNone, "any", all); len(got) != 0 {
+	keepNone := CustomToolFilter(func(_ context.Context, _ any, _ string, _ []CustomTool) []CustomTool { return []CustomTool{} })
+	if got := visibleCustomTools(ctx, keepNone, nil, "any", all); len(got) != 0 {
 		t.Fatalf("empty-slice filter: got %d tools, want 0", len(got))
 	}
 
 	// 返回子集:仅保留 now。
-	keepNow := CustomToolFilter(func(_ context.Context, _ string, in []CustomTool) []CustomTool {
+	keepNow := CustomToolFilter(func(_ context.Context, _ any, _ string, in []CustomTool) []CustomTool {
 		var out []CustomTool
 		for _, ct := range in {
 			if ct.Tool.Name == "now" {
@@ -83,7 +83,7 @@ func TestVisibleCustomTools(t *testing.T) {
 		}
 		return out
 	})
-	got := visibleCustomTools(ctx, keepNow, "any", all)
+	got := visibleCustomTools(ctx, keepNow, nil, "any", all)
 	if len(got) != 1 || got[0].Tool.Name != "now" {
 		t.Fatalf("subset filter: got %+v, want [now]", got)
 	}
@@ -142,7 +142,7 @@ func TestRegisterCustomTools(t *testing.T) {
 // 不同 token 的 session 看到不同子集;被藏工具 call 返回错误(unknown tool)。
 func TestHTTPHandler_CustomToolVisibility(t *testing.T) {
 	// admin 全开(nil);其他 token 只能看 now。
-	filter := CustomToolFilter(func(_ context.Context, token string, all []CustomTool) []CustomTool {
+	filter := CustomToolFilter(func(_ context.Context, _ any, token string, all []CustomTool) []CustomTool {
 		if token == "admin" {
 			return nil
 		}
@@ -155,7 +155,7 @@ func TestHTTPHandler_CustomToolVisibility(t *testing.T) {
 		return out
 	})
 
-	alwaysOK := func(_ context.Context, _ string) error { return nil }
+	alwaysOK := func(_ context.Context, _ string) (any, error) { return nil, nil }
 	cfg := &Config{
 		Name:             "test",
 		Version:          "1.0",
@@ -202,7 +202,7 @@ func TestHTTPHandler_CustomToolVisibility(t *testing.T) {
 
 // TestCustomToolsCoexist 验证生成工具与自定义工具在同一 session 并存、互不干扰。
 func TestCustomToolsCoexist(t *testing.T) {
-	alwaysOK := func(_ context.Context, _ string) error { return nil }
+	alwaysOK := func(_ context.Context, _ string) (any, error) { return nil, nil }
 	cfg := &Config{
 		Name:           "test",
 		Version:        "1.0",

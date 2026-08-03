@@ -35,13 +35,13 @@ type Config struct {
 
 // TokenValidator 校验 Bearer token(API Key)是否有效,返回 nil 表示通过。
 // 这是 MCP 层唯一的鉴权动作;具体业务权限交由后端处理。
-type TokenValidator func(ctx context.Context, token string) error
+type TokenValidator func(ctx context.Context, token string) (any, error)
 
 // ToolFilter 由调用方实现:给定 token 与全量工具表,返回该 token 可见的子集。
 // 返回 nil  = 全部可见(向后兼容,默认行为)。
 // 返回空切片 = 全部不可见。
 // 仅裁剪 tools/list 的可见性;真正的调用鉴权仍由后端 casbin 承担(MCP 层不做业务鉴权)。
-type ToolFilter func(ctx context.Context, token string, all []ToolSpec) []ToolSpec
+type ToolFilter func(ctx context.Context, user any, token string, all []ToolSpec) []ToolSpec
 
 // CustomTool 描述一个行为完全自定的对外 MCP tool:消费方直接提供 go-sdk 的 Tool 声明
 // 与 handler,不经 forward/callBackend 透传到后端。适用于本地计算、外部服务调用、
@@ -57,7 +57,7 @@ type CustomTool struct {
 // CustomToolFilter 由调用方实现:给定 token 与全量自定义工具表,返回该 token 可见的子集。
 // 语义与 ToolFilter 一致:返回 nil = 全部可见(向后兼容,默认);返回空切片 = 全部不可见。
 // 仅裁剪 tools/list 的可见性,与 ToolFilter 互不影响。
-type CustomToolFilter func(ctx context.Context, token string, all []CustomTool) []CustomTool
+type CustomToolFilter func(ctx context.Context, user any, token string, all []CustomTool) []CustomTool
 
 // ResponseHandler 由调用方实现:给定后端响应体(已读完)与 HTTP 状态码,判定本次调用成功与否,
 // 并返回回传给 LLM 的文本。ok=true 时库构造正常结果(textResult),ok=false 时构造 isError

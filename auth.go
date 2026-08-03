@@ -8,11 +8,17 @@ import (
 
 // tokenCtxKey 是注入 context 的 token 键,用空结构体避免被其他包误读。
 type tokenCtxKey struct{}
+type userCtxKey struct{}
 
 // tokenFromContext 取出鉴权 middleware 注入的 token。空串表示未鉴权。
 func tokenFromContext(ctx context.Context) string {
 	token, _ := ctx.Value(tokenCtxKey{}).(string)
 	return token
+}
+
+// userFromContext 取出鉴权 middleware 注入的 user(TokenValidator 的返回值)。nil 表示未鉴权。
+func userFromContext(ctx context.Context) any {
+	return ctx.Value(userCtxKey{})
 }
 
 // requireToken 是一刀切鉴权 middleware:对所有 HTTP 方法(含 initialize 握手、SSE GET、
@@ -29,12 +35,16 @@ func requireToken(v TokenValidator, next http.Handler) http.Handler {
 			return
 		}
 
-		if err := v(r.Context(), token); err != nil {
+		user, err := v(r.Context(), token)
+		if err != nil {
 			unauthorized(w)
 			return
 		}
 
-		req := r.WithContext(context.WithValue(r.Context(), tokenCtxKey{}, token))
+		ctx := context.WithValue(r.Context(), tokenCtxKey{}, token)
+		ctx = context.WithValue(ctx, userCtxKey{}, user)
+
+		req := r.WithContext(ctx)
 
 		next.ServeHTTP(w, req)
 	})

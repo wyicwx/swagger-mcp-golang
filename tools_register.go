@@ -102,6 +102,10 @@ type toolInputProp struct {
 	Properties map[string]toolInputProp `json:"properties,omitempty"`
 	// Items 描述 array 的单个元素(对齐 JSON Schema items);object 不用此字段。
 	Items *toolInputProp `json:"items,omitempty"`
+	// AdditionalProperties 表示该 object 是否接受任意未声明的键(对齐 JSON Schema
+	// additionalProperties)。仅当 object 且无 properties/items 时由 toInputProp 兜底置 true,
+	// 用于 map[string]any 这类自由结构字段。指针 + omitempty:仅置 true 时才渲染。
+	AdditionalProperties *bool `json:"additionalProperties,omitempty"`
 }
 
 // inputSchema 把 Params 转为输入 JSON Schema(object + required)。
@@ -126,6 +130,11 @@ func toInputProp(p ParamSpec) toolInputProp {
 		for _, sub := range p.Properties {
 			prop.Properties[sub.Name] = toInputProp(sub)
 		}
+	} else if p.Type == "object" && p.Items == nil {
+		// 无显式字段定义的自由 object(如 map[string]any):允许任意键,否则严格校验的
+		// 客户端/LLM 会把 {"type":"object"} 理解为只接受空对象 {},任意键被拒。
+		t := true
+		prop.AdditionalProperties = &t
 	}
 	if p.Items != nil {
 		item := toInputProp(*p.Items)

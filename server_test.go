@@ -108,6 +108,38 @@ func TestInputSchema_NestedProperties(t *testing.T) {
 	}
 }
 
+// TestInputSchema_FreeFormObject 验证 object 且无 properties 的参数(如 map[string]any)
+// 兜底渲染 additionalProperties:true,使 LLM 能传递任意键值;同时确认带 properties 的
+// object 不受影响(不带 additionalProperties)。
+func TestInputSchema_FreeFormObject(t *testing.T) {
+	ts := ToolSpec{
+		Name: "tasks_submit",
+		Params: []ParamSpec{
+			{Name: "template_key", In: "body", Type: "string", Required: true},
+			{Name: "params", In: "body", Type: "object", Desc: "自由结构参数"}, // map[string]any
+			{Name: "attrs", In: "body", Type: "object", Properties: []ParamSpec{ // 显式字段,不应带 additionalProperties
+				{Name: "color", In: "body", Type: "string"},
+			}},
+		},
+	}
+
+	schema := ts.inputSchema()
+	b, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	got := string(b)
+
+	// 自由 object 应声明允许任意键。
+	if !strings.Contains(got, `"params":{"type":"object","description":"自由结构参数","additionalProperties":true}`) {
+		t.Errorf("自由 object 应渲染 additionalProperties:true,got: %s", got)
+	}
+	// 带 properties 的 object 不应带 additionalProperties(零影响回归)。
+	if strings.Contains(got, `"attrs":{"type":"object","properties":{"color":{"type":"string"}},"additionalProperties"`) {
+		t.Errorf("带 properties 的 object 不应带 additionalProperties,got: %s", got)
+	}
+}
+
 // TestRegisterGeneratedTools_NestedSchema 端到端验证:带嵌套 Properties 的 ToolSpec 注册到 go-sdk
 // 后,客户端 ListTools 能拿回含嵌套结构的 inputSchema。这确认 go-sdk 接受嵌套 JSON Schema(非仅顶层标量)。
 func TestRegisterGeneratedTools_NestedSchema(t *testing.T) {

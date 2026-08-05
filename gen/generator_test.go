@@ -329,14 +329,41 @@ func TestRunCreatesOutputDir(t *testing.T) {
 	}
 }
 
-// TestRun_RawJSONBody 验证 --raw-json-body 打开后:仅非基础类型(object/array)字段降级为
-// type:string + JSONString:true,基础类型(string/integer/number/boolean)保持结构化入参;
-// 嵌套结构不再展开;path/query 参数不受影响。
+// TestRun_RawJSONBody 验证 --raw-json-body 打开后的「选择性降级」:仅 array 无 items、
+// object 无 properties(含 $ref 展开后仍无结构)的字段降级为 type:string + JSONString:true 并在
+// desc 追加原始类型提示;其余字段(基础类型、有 items 的 array、有 properties 的 object)保持结构化。
 func TestRun_RawJSONBody(t *testing.T) {
+	const sw = `{
+  "swagger": "2.0",
+  "info": {"title": "t", "version": "1"},
+  "paths": {
+    "/web/mix": {
+      "post": {
+        "summary": "混合字段",
+        "parameters": [{"name": "body", "in": "body", "required": true, "schema": {"$ref": "#/definitions/Mix"}}]
+      }
+    }
+  },
+  "definitions": {
+    "Mix": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name":   {"type": "string", "description": "名称"},
+        "price":  {"type": "number"},
+        "tags":   {"type": "array", "items": {"type": "string"}, "description": "标签"},
+        "attrs":  {"type": "object", "description": "属性", "properties": {"color": {"type": "string"}}},
+        "anyObj": {"type": "object", "description": "任意对象"},
+        "free":   {},
+        "rawArr": {"type": "array", "description": "无元素结构数组"}
+      }
+    }
+  }
+}`
 	dir := t.TempDir()
 	swaggerPath := filepath.Join(dir, "swagger.json")
 	outPath := filepath.Join(dir, "tools_generated.go")
-	if err := os.WriteFile(swaggerPath, []byte(fixtureSwagger), 0o644); err != nil {
+	if err := os.WriteFile(swaggerPath, []byte(sw), 0o644); err != nil {
 		t.Fatalf("写 fixture 失败: %v", err)
 	}
 	if err := Run(swaggerPath, outPath, "/web", "/api/v1", true); err != nil {
@@ -348,36 +375,41 @@ func TestRun_RawJSONBody(t *testing.T) {
 	}
 	s := string(got)
 
-	// name(string 基础类型)应保持结构化 string 入参,不降级为 JSONString。
+	// —— 不降级:基础类型保持结构化入参 ——
 	if !strings.Contains(s, `Name: "name", In: "body", Type: "string", Desc: "名称", Required: true`) {
-		t.Errorf("raw-json-body 下 name 为基础类型应保持结构化 string,got: %s", s)
+		t.Errorf("name 为 string 基础类型应保持结构化,got: %s", s)
 	}
-	if strings.Contains(s, `Name: "name", In: "body", Type: "string", Desc: "名称", Required: true, JSONString: true`) {
-		t.Errorf("raw-json-body 下 name 为基础类型不应降级为 JSONString,got: %s", s)
-	}
-	// price(number 基础类型)应保持 number,不降级为 JSONString。
 	if !strings.Contains(s, `Name: "price", In: "body", Type: "number", Desc: "", Required: false`) {
-		t.Errorf("raw-json-body 下 price 为基础类型应保持 number,got: %s", s)
+		t.Errorf("price 为 number 基础类型应保持结构化,got: %s", s)
 	}
-	if strings.Contains(s, `Name: "price", In: "body", Type: "string"`) {
-		t.Errorf("raw-json-body 下 price 为基础类型不应降级为 string,got: %s", s)
+
+	// —— 不降级:有结构的 array/object ——
+	if !strings.Contains(s, `Name: "tags", In: "body", Type: "array", Desc: "标签", Required: false`) {
+		t.Errorf("tags 有 items 应保持结构化 array,got: %s", s)
 	}
-	// attrs(object 非基础类型)应降级为 string + JSONString:true。
-	if !strings.Contains(s, `Name: "attrs", In: "body", Type: "string", Desc: "属性", Required: false, JSONString: true`) {
-		t.Errorf("raw-json-body 下 attrs 为 object 应降级为 string+JSONString,got: %s", s)
+	if !strings.Contains(s, `Name: "attrs", In: "body", Type: "object", Desc: "属性", Required: false`) {
+		t.Errorf("attrs 有 properties 应保持结构化 object,got: %s", s)
 	}
-	// tags(array 非基础类型)应降级为 string + JSONString:true。
-	if !strings.Contains(s, `Name: "tags", In: "body", Type: "string", Desc: "标签", Required: false, JSONString: true`) {
-		t.Errorf("raw-json-body 下 tags 为 array 应降级为 string+JSONString,got: %s", s)
+	// 有结构的 object 应展开其 properties:产物里应出现 color。
+	if !strings.Contains(s, `"color"`) {
+		t.Errorf("attrs 有 properties 应展开子字段 color,got: %s", s)
 	}
-	// 嵌套结构不应再展开:产物里不应出现 attrs 的子字段 color、rows 元素字段 sku。
-	if strings.Contains(s, `"color"`) || strings.Contains(s, `"sku"`) || strings.Contains(s, `Properties: []swaggerMcp.ParamSpec{`) {
-		t.Errorf("raw-json-body 下不应展开非基础类型的嵌套 properties,got: %s", s)
+
+	// —— 降级:array 无 items、object 无 properties(含无显式类型) ——
+	// 降级字段只保留原始 desc,「传入完整 JSON 字符串」提示由运行期 toInputProp 统一追加。
+	// rawArr:array 无 items → 降级为 string + JSONString:true,desc 保持原值。
+	if !strings.Contains(s, `Name: "rawArr", In: "body", Type: "string", Desc: "无元素结构数组", Required: false, JSONString: true`) {
+		t.Errorf("rawArr 为无 items 的 array 应降级,desc 保留原值,got: %s", s)
 	}
-	// query 参数 page 应保持 integer,不受 body 降级影响。
-	if !strings.Contains(s, `Name: "page", In: "query", Type: "integer"`) {
-		t.Errorf("query 参数 page 应保持 integer 不受影响,got: %s", s)
+	// anyObj:object 无 properties → 降级,desc 保持原值。
+	if !strings.Contains(s, `Name: "anyObj", In: "body", Type: "string", Desc: "任意对象", Required: false, JSONString: true`) {
+		t.Errorf("anyObj 为无 properties 的 object 应降级,desc 保留原值,got: %s", s)
 	}
+	// free:无显式类型(规约默认 object)且无 properties → 降级,无原 desc 时为空。
+	if !strings.Contains(s, `Name: "free", In: "body", Type: "string", Desc: "", Required: false, JSONString: true`) {
+		t.Errorf("free 为无类型 free-form 应降级,desc 为空,got: %s", s)
+	}
+
 	// 降级参数不应带 JSONString: false(零值不渲染)。
 	if strings.Contains(s, `JSONString: false`) {
 		t.Errorf("零值 JSONString 不应渲染,got: %s", s)

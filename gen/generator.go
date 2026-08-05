@@ -192,12 +192,13 @@ func buildParamDef(p spec.Parameter) (paramDef, bool) {
 // expandBody 把 body 参数(经 ExpandSpec 已内联的)顶层 properties 展开为多个 in=body 参数;
 // 嵌套 object/array 经 expandSchema 递归展开其关联结构体的字段。properties 为空时告警(罕见)。
 //
-// rawJSONBody 为 true 时走「选择性降级」:每个顶层 body 字段按其类型分流——
-//   - 基础类型(string/integer/number/boolean):保持结构化入参,LLM 直接按类型传标量值。
-//   - 非基础类型(object/array):渲染成单一 JSON 字符串入参(type:string + JSONString=true),
-//     对 LLM 隐藏内部结构,由运行期 handler 还原。
+// rawJSONBody 为 true 时走「选择性降级」:只对「无法用结构化 schema 描述清楚」的字段降级——
+//   - array 但无 items:元素结构未知,降级为 JSON 字符串入参(type:string + JSONString=true)。
+//   - object 但无 properties:字段集合未知(free-form/任意对象),同样降级。
+//   - 其余(基础类型、有 items 的 array、有 properties 的 object):保持结构化入参。
 //
-// 只对非基础类型降级,避免把 name/price 这类本就清晰的标量也裹成 JSON 文本、徒增 LLM 负担。
+// 降级字段对 LLM 暴露为单一 JSON 字符串,由运行期 toInputProp 据标记统一追加「传入完整 JSON
+// 字符串」提示、handler 还原后透传;生成期只保留原始 desc,不再重复提示。
 // 整段 body 无法逐字段展开(如 schema 无 properties 或为 array 根)时,降级为单个名为 body 的
 // JSON 字符串入参兜底,确保 LLM 仍有通道把完整请求体传进来。
 func expandBody(root *spec.Swagger, p spec.Parameter, rawJSONBody bool) []paramDef {
@@ -215,33 +216,46 @@ func expandBody(root *spec.Swagger, p spec.Parameter, rawJSONBody bool) []paramD
 	}
 	out := make([]paramDef, 0, len(p.Schema.Properties))
 	for _, pp := range orderedProps(p.Schema.Properties) {
-		if rawJSONBody && !isPrimitiveSchema(pp.schema) {
-			// 非基础类型(object/array)降级为 JSON 字符串入参,绕过结构化 schema 的束缚。
-			out = append(out, paramDef{
-				Name:       pp.name,
-				In:         "body",
-				Type:       "string",
-				Desc:       strings.TrimSpace(pp.schema.Description),
-				Required:   required[pp.name],
-				JSONString: true,
-			})
-			continue
+		if rawJSONBody {
+			// 顶层字段可能是 $ref(如 meta),先解析拿到真实 schema 再判降级。
+			resolved := resolveSchemaRef(root, pp.schema)
+			if rawJSONDegradeKind(resolved) {
+				// array 无 items / object 无 properties:降级为 JSON 字符串入参,desc 保留原值
+				// (运行期 toInputProp 据 JSONString 标记统一追加「传入完整 JSON 字符串」提示)。
+				out = append(out, paramDef{
+					Name:       pp.name,
+					In:         "body",
+					Type:       "string",
+					Desc:       strings.TrimSpace(resolved.Description),
+					Required:   required[pp.name],
+					JSONString: true,
+				})
+				continue
+			}
 		}
-		// 基础类型(含 rawJSONBody 关闭时的所有字段):走结构化展开。
+		// 其余字段(含 rawJSONBody 关闭时的全部):走结构化展开。
 		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], 0))
 	}
 	return out
 }
 
-// isPrimitiveSchema 判断 schema 是否为基础标量类型(string/integer/number/boolean)。
-// object/array 与无显式类型(规约默认按 object 处理)均视为非基础,用于 rawJSONBody 的降级分流。
-func isPrimitiveSchema(s spec.Schema) bool {
+// rawJSONDegradeKind 判断已解析的 schema 是否应被 rawJSONBody 降级:命中返回 true。
+//   - array 且无 items → 降级(元素结构未知)
+//   - object 且无 properties(含无显式 type 的 free-form)→ 降级(字段集合未知)
+//   - 其余(基础类型、有结构的 object/array)→ 不降级
+func rawJSONDegradeKind(s spec.Schema) bool {
 	switch schemaType(s) {
-	case "string", "integer", "number", "boolean":
-		return true
-	default:
-		return false
+	case "array":
+		if _, ok := arrayItemSchema(s); !ok {
+			return true
+		}
+	case "object", "":
+		// schemaType 无显式 type 返回 "",Swagger 规约默认按 object 处理;无 properties 即 free-form。
+		if len(s.Properties) == 0 {
+			return true
+		}
 	}
+	return false
 }
 
 // opDescRawBody 为无可展开 properties 的 body 参数构造描述,用于 rawJSONBody 兜底入参。

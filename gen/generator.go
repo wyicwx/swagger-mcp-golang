@@ -192,10 +192,14 @@ func buildParamDef(p spec.Parameter) (paramDef, bool) {
 // expandBody 把 body 参数(经 ExpandSpec 已内联的)顶层 properties 展开为多个 in=body 参数;
 // 嵌套 object/array 经 expandSchema 递归展开其关联结构体的字段。properties 为空时告警(罕见)。
 //
-// rawJSONBody 为 true 时走降级路径:每个顶层 body 字段不递归展开结构,而是渲染成单一
-// JSON 字符串入参(type:string + JSONString=true),对 LLM 隐藏内部结构,由运行期 handler
-// 还原。整段 body 无法逐字段展开(如 schema 无 properties 或为 array 根)时,降级为单个
-// 名为 body 的 JSON 字符串入参兜底,确保 LLM 仍有通道把完整请求体传进来。
+// rawJSONBody 为 true 时走「选择性降级」:每个顶层 body 字段按其类型分流——
+//   - 基础类型(string/integer/number/boolean):保持结构化入参,LLM 直接按类型传标量值。
+//   - 非基础类型(object/array):渲染成单一 JSON 字符串入参(type:string + JSONString=true),
+//     对 LLM 隐藏内部结构,由运行期 handler 还原。
+//
+// 只对非基础类型降级,避免把 name/price 这类本就清晰的标量也裹成 JSON 文本、徒增 LLM 负担。
+// 整段 body 无法逐字段展开(如 schema 无 properties 或为 array 根)时,降级为单个名为 body 的
+// JSON 字符串入参兜底,确保 LLM 仍有通道把完整请求体传进来。
 func expandBody(root *spec.Swagger, p spec.Parameter, rawJSONBody bool) []paramDef {
 	if p.Schema == nil || len(p.Schema.Properties) == 0 {
 		if rawJSONBody {
@@ -211,7 +215,8 @@ func expandBody(root *spec.Swagger, p spec.Parameter, rawJSONBody bool) []paramD
 	}
 	out := make([]paramDef, 0, len(p.Schema.Properties))
 	for _, pp := range orderedProps(p.Schema.Properties) {
-		if rawJSONBody {
+		if rawJSONBody && !isPrimitiveSchema(pp.schema) {
+			// 非基础类型(object/array)降级为 JSON 字符串入参,绕过结构化 schema 的束缚。
 			out = append(out, paramDef{
 				Name:       pp.name,
 				In:         "body",
@@ -222,9 +227,21 @@ func expandBody(root *spec.Swagger, p spec.Parameter, rawJSONBody bool) []paramD
 			})
 			continue
 		}
+		// 基础类型(含 rawJSONBody 关闭时的所有字段):走结构化展开。
 		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], 0))
 	}
 	return out
+}
+
+// isPrimitiveSchema 判断 schema 是否为基础标量类型(string/integer/number/boolean)。
+// object/array 与无显式类型(规约默认按 object 处理)均视为非基础,用于 rawJSONBody 的降级分流。
+func isPrimitiveSchema(s spec.Schema) bool {
+	switch schemaType(s) {
+	case "string", "integer", "number", "boolean":
+		return true
+	default:
+		return false
+	}
 }
 
 // opDescRawBody 为无可展开 properties 的 body 参数构造描述,用于 rawJSONBody 兜底入参。

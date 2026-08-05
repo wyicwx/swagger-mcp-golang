@@ -329,8 +329,9 @@ func TestRunCreatesOutputDir(t *testing.T) {
 	}
 }
 
-// TestRun_RawJSONBody 验证 --raw-json-body 打开后:body 顶层字段降级为 type:string +
-// JSONString:true,不再递归展开嵌套结构;同时 path/query 参数不受影响。
+// TestRun_RawJSONBody 验证 --raw-json-body 打开后:仅非基础类型(object/array)字段降级为
+// type:string + JSONString:true,基础类型(string/integer/number/boolean)保持结构化入参;
+// 嵌套结构不再展开;path/query 参数不受影响。
 func TestRun_RawJSONBody(t *testing.T) {
 	dir := t.TempDir()
 	swaggerPath := filepath.Join(dir, "swagger.json")
@@ -347,18 +348,31 @@ func TestRun_RawJSONBody(t *testing.T) {
 	}
 	s := string(got)
 
-	// products_create(POST /web/products)的每个 body 字段都应是 string + JSONString:true。
-	// name 是 required 字段,校验它带上 JSONString: true。
-	if !strings.Contains(s, `Name: "name", In: "body", Type: "string", Desc: "名称", Required: true, JSONString: true`) {
-		t.Errorf("raw-json-body 下 name 应降级为 string+JSONString,got: %s", s)
+	// name(string 基础类型)应保持结构化 string 入参,不降级为 JSONString。
+	if !strings.Contains(s, `Name: "name", In: "body", Type: "string", Desc: "名称", Required: true`) {
+		t.Errorf("raw-json-body 下 name 为基础类型应保持结构化 string,got: %s", s)
 	}
-	// price 非必填,校验同样降级。
-	if !strings.Contains(s, `Name: "price", In: "body", Type: "string", Desc: "", Required: false, JSONString: true`) {
-		t.Errorf("raw-json-body 下 price 应降级为 string+JSONString,got: %s", s)
+	if strings.Contains(s, `Name: "name", In: "body", Type: "string", Desc: "名称", Required: true, JSONString: true`) {
+		t.Errorf("raw-json-body 下 name 为基础类型不应降级为 JSONString,got: %s", s)
 	}
-	// 嵌套结构不应再展开:产物里不应出现 attrs 的子字段 color(Properties 渲染)。
-	if strings.Contains(s, `"color"`) || strings.Contains(s, `Properties: []swaggerMcp.ParamSpec{`) {
-		t.Errorf("raw-json-body 下不应展开嵌套 properties,got: %s", s)
+	// price(number 基础类型)应保持 number,不降级为 JSONString。
+	if !strings.Contains(s, `Name: "price", In: "body", Type: "number", Desc: "", Required: false`) {
+		t.Errorf("raw-json-body 下 price 为基础类型应保持 number,got: %s", s)
+	}
+	if strings.Contains(s, `Name: "price", In: "body", Type: "string"`) {
+		t.Errorf("raw-json-body 下 price 为基础类型不应降级为 string,got: %s", s)
+	}
+	// attrs(object 非基础类型)应降级为 string + JSONString:true。
+	if !strings.Contains(s, `Name: "attrs", In: "body", Type: "string", Desc: "属性", Required: false, JSONString: true`) {
+		t.Errorf("raw-json-body 下 attrs 为 object 应降级为 string+JSONString,got: %s", s)
+	}
+	// tags(array 非基础类型)应降级为 string + JSONString:true。
+	if !strings.Contains(s, `Name: "tags", In: "body", Type: "string", Desc: "标签", Required: false, JSONString: true`) {
+		t.Errorf("raw-json-body 下 tags 为 array 应降级为 string+JSONString,got: %s", s)
+	}
+	// 嵌套结构不应再展开:产物里不应出现 attrs 的子字段 color、rows 元素字段 sku。
+	if strings.Contains(s, `"color"`) || strings.Contains(s, `"sku"`) || strings.Contains(s, `Properties: []swaggerMcp.ParamSpec{`) {
+		t.Errorf("raw-json-body 下不应展开非基础类型的嵌套 properties,got: %s", s)
 	}
 	// query 参数 page 应保持 integer,不受 body 降级影响。
 	if !strings.Contains(s, `Name: "page", In: "query", Type: "integer"`) {

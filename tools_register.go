@@ -34,6 +34,10 @@ type ParamSpec struct {
 	// Items 描述 array 的单个元素结构,仅当 Type 为 array 时非空(对齐 JSON Schema items)。
 	// 元素为 object 时,该 ParamSpec 的 Type=object 且带 Properties;元素为标量时为标量 ParamSpec。
 	Items *ParamSpec
+	// JSONString 标记该 body 参数为「JSON 字符串入参」:对 LLM 暴露 type:string 的 schema,
+	// 让 LLM 直接传一段 JSON 文本(而非按结构化 schema 拼参),handler 再 json.Unmarshal 还原后透传。
+	// 用于后端校验极严、结构化 schema 反而限制 LLM 发挥的场景。仅对 body 参数有意义。
+	JSONString bool
 }
 
 // visibleTools 应用 ToolFilter,返回最终要注册到 server 的工具集。
@@ -124,6 +128,11 @@ func (ts ToolSpec) inputSchema() toolInputSchema {
 // toInputProp 把单个 ParamSpec 转为 toolInputProp,递归渲染嵌套 JSON Schema:
 // object → properties;array → items;标量 → 仅 type/desc。严格对齐 JSON Schema 规范。
 func toInputProp(p ParamSpec) toolInputProp {
+	// JSONString:把参数对 LLM 暴露为单一 JSON 字符串入参,绕过结构化 schema 的束缚。
+	// 不渲染 properties/items/additionalProperties——它就是一段文本,由 handler 还原结构。
+	if p.JSONString {
+		return toolInputProp{Type: "string", Description: jsonStringDesc(p.Desc)}
+	}
 	prop := toolInputProp{Type: p.Type, Description: p.Desc}
 	if len(p.Properties) > 0 {
 		prop.Properties = make(map[string]toolInputProp, len(p.Properties))
@@ -141,6 +150,15 @@ func toInputProp(p ParamSpec) toolInputProp {
 		prop.Items = &item
 	}
 	return prop
+}
+
+// jsonStringDesc 构造 JSON 字符串入参的描述:在原 desc 基础上提示 LLM 传入完整 JSON 文本。
+func jsonStringDesc(desc string) string {
+	const hint = "传入完整 JSON 字符串"
+	if desc == "" {
+		return hint
+	}
+	return desc + "(" + hint + ")"
 }
 
 // handler 返回通用透传 handler:闭包捕获 baseURL 与响应处理 handle,从 Arguments 取参 → 填 path
@@ -168,7 +186,7 @@ func (ts ToolSpec) handler(baseURL string, handle ResponseHandler) mcpsdk.ToolHa
 			case "query":
 				q.Set(p.Name, fmt.Sprint(v))
 			case "body":
-				body[p.Name] = v
+				body[p.Name] = decodeJSONString(p, v)
 			}
 		}
 
@@ -179,4 +197,23 @@ func (ts ToolSpec) handler(baseURL string, handle ResponseHandler) mcpsdk.ToolHa
 
 		return callBackend(ctx, handle, baseURL, ts.Method, path, q.Encode(), bodyArg)
 	}
+}
+
+// decodeJSONString 处理 JSONString 标记的 body 参数:LLM 按字符串 schema 传入了一段 JSON 文本,
+// 这里 json.Unmarshal 还原成真实结构(map/slice/标量)后透传给后端,使后端收到的是正常 JSON 请求体。
+// 非 JSONString 参数原样返回;JSONString 但传入的不是合法 JSON(或非字符串)时宽松回退为原值,
+// 交由后端校验或 ResponseHandler 反馈——不在本层硬报错,避免协议级失败阻断 LLM 自我纠正。
+func decodeJSONString(p ParamSpec, v any) any {
+	if !p.JSONString {
+		return v
+	}
+	s, ok := v.(string)
+	if !ok {
+		return v // LLM 传了非字符串(如直接传了对象),原样透传
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(s), &decoded); err != nil {
+		return v // 非合法 JSON:原样透传,让后端/ResponseHandler 反馈
+	}
+	return decoded
 }

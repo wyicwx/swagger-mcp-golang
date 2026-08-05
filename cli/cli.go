@@ -16,6 +16,7 @@ import (
 // 不依赖运行时配置与基础设施;命令定义、flag 全部留在本自包含子包内。
 func RegisterCLI(rootCmd *cobra.Command) {
 	var swaggerPath, outPath, urlPrefix, replaceUrlPrefix string
+	var rawJSONBody bool
 
 	cmd := &cobra.Command{
 		Use:   "gen-mcp-tools",
@@ -24,7 +25,7 @@ func RegisterCLI(rootCmd *cobra.Command) {
 		// 覆盖 rootCmd.PersistentPreRunE:跳过 app.Setup(本命令不依赖配置/基础设施)。
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return nil },
 		Run: func(_ *cobra.Command, _ []string) {
-			if err := gen.Run(swaggerPath, outPath, urlPrefix, replaceUrlPrefix); err != nil {
+			if err := gen.Run(swaggerPath, outPath, urlPrefix, replaceUrlPrefix, rawJSONBody); err != nil {
 				slog.Error("gen-mcp-tools 失败", "error", err)
 				os.Exit(1)
 			}
@@ -46,6 +47,11 @@ func RegisterCLI(rootCmd *cobra.Command) {
 	// 指定产物输出路径
 	cmd.Flags().StringVar(&outPath, "output",
 		"internal/http/mcp/generated.go", "产物输出路径")
+
+	// 降级 body 参数为 JSON 字符串入参:打开后所有 body 字段对 LLM 暴露为 type:string,
+	// 由运行期 handler 还原结构后透传,绕过结构化 schema 的束缚(后端校验极严场景)。
+	cmd.Flags().BoolVar(&rawJSONBody, "raw-json-body", false,
+		"将 body 参数降级为 JSON 字符串入参(对 LLM 隐藏结构,handler 自动还原)")
 
 	rootCmd.AddCommand(cmd)
 }

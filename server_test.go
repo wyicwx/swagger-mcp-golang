@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -137,6 +138,77 @@ func TestInputSchema_FreeFormObject(t *testing.T) {
 	// 带 properties 的 object 不应带 additionalProperties(零影响回归)。
 	if strings.Contains(got, `"attrs":{"type":"object","properties":{"color":{"type":"string"}},"additionalProperties"`) {
 		t.Errorf("带 properties 的 object 不应带 additionalProperties,got: %s", got)
+	}
+}
+
+// TestInputSchema_JSONString 验证 JSONString 标记的参数对 LLM 暴露为 type:string,并附带
+// 「传入完整 JSON 字符串」提示;带 Properties 的字段在 JSONString 下被忽略(不渲染结构)。
+func TestInputSchema_JSONString(t *testing.T) {
+	ts := ToolSpec{
+		Name: "products_create",
+		Params: []ParamSpec{
+			{Name: "attrs", In: "body", Type: "object", JSONString: true, Desc: "属性",
+				Properties: []ParamSpec{{Name: "color", In: "body", Type: "string"}}}, // JSONString 下应忽略
+			{Name: "raw", In: "body", Type: "string", JSONString: true}, // 无 desc 也应有提示
+		},
+	}
+
+	schema := ts.inputSchema()
+	b, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	got := string(b)
+
+	// JSONString 参数渲染为 string + 提示,不渲染 properties/additionalProperties。
+	if !strings.Contains(got, `"attrs":{"type":"string","description":"属性(传入完整 JSON 字符串)"}`) {
+		t.Errorf("JSONString 参数应渲染为 string+提示,got: %s", got)
+	}
+	// 无 desc 时仍带提示。
+	if !strings.Contains(got, `"raw":{"type":"string","description":"传入完整 JSON 字符串"}`) {
+		t.Errorf("无 desc 的 JSONString 参数应有默认提示,got: %s", got)
+	}
+	// 不应泄漏内部 Properties 结构。
+	if strings.Contains(got, `"color"`) || strings.Contains(got, `"additionalProperties"`) {
+		t.Errorf("JSONString 参数不应渲染 properties/additionalProperties,got: %s", got)
+	}
+}
+
+// TestDecodeJSONString 验证 handler 对 JSONString 参数的字符串值做 json.Unmarshal 还原;
+// 非 JSONString 参数原样返回,JSONString 但传入非合法 JSON/非字符串时宽松回退为原值。
+func TestDecodeJSONString(t *testing.T) {
+	// 非 JSONString:原样返回。
+	got := decodeJSONString(ParamSpec{In: "body", Type: "object"}, map[string]any{"a": 1})
+	if !reflect.DeepEqual(got, map[string]any{"a": 1}) {
+		t.Errorf("非 JSONString 参数应原样返回,got: %v", got)
+	}
+
+	jsonParam := ParamSpec{In: "body", JSONString: true}
+
+	// 合法 JSON 字符串:还原为结构。
+	got = decodeJSONString(jsonParam, `{"name":"x","qty":2}`)
+	want := map[string]any{"name": "x", "qty": float64(2)}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("JSONString 合法 JSON 应还原为 map,got: %v want %v", got, want)
+	}
+
+	// JSON 数组字符串:还原为 slice。
+	got = decodeJSONString(jsonParam, `[1,2,3]`)
+	if !reflect.DeepEqual(got, []any{float64(1), float64(2), float64(3)}) {
+		t.Errorf("JSON 数组应还原为 slice,got: %v", got)
+	}
+
+	// 非合法 JSON:宽松回退为原字符串。
+	got = decodeJSONString(jsonParam, "not-a-json")
+	if got != "not-a-json" {
+		t.Errorf("非合法 JSON 应原样透传,got: %v", got)
+	}
+
+	// 传入非字符串(LLM 直接传了对象):原样透传。
+	obj := map[string]any{"k": "v"}
+	got = decodeJSONString(jsonParam, obj)
+	if !reflect.DeepEqual(got, obj) {
+		t.Errorf("非字符串值应原样透传,got: %v", got)
 	}
 }
 

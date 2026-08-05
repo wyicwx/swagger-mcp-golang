@@ -84,7 +84,7 @@ func TestRun(t *testing.T) {
 	if err := os.WriteFile(swaggerPath, []byte(fixtureSwagger), 0o644); err != nil {
 		t.Fatalf("写 fixture 失败: %v", err)
 	}
-	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", false); err != nil {
 		t.Fatalf("Run 失败: %v", err)
 	}
 	got, err := os.ReadFile(outPath)
@@ -160,7 +160,7 @@ func TestRun(t *testing.T) {
 	}
 
 	// 稳定性:再跑一次,产物应字节级一致
-	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", false); err != nil {
 		t.Fatalf("二次 Run 失败: %v", err)
 	}
 	got2, _ := os.ReadFile(outPath)
@@ -209,7 +209,7 @@ func TestRun_SelfReferencingArrayItems(t *testing.T) {
 	if err := os.WriteFile(swaggerPath, []byte(sw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", false); err != nil {
 		t.Fatalf("Run 失败: %v", err)
 	}
 	s, err := os.ReadFile(outPath)
@@ -271,7 +271,7 @@ func TestRun_SkipsFormDataOperation(t *testing.T) {
 	if err := os.WriteFile(swaggerPath, []byte(sw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", false); err != nil {
 		t.Fatalf("Run 失败: %v", err)
 	}
 	got, err := os.ReadFile(outPath)
@@ -308,7 +308,7 @@ func TestRunDuplicateName(t *testing.T) {
 	if err := os.WriteFile(swaggerPath, []byte(dup), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", false); err != nil {
 		t.Fatalf("不应失败: %v", err)
 	}
 }
@@ -321,10 +321,88 @@ func TestRunCreatesOutputDir(t *testing.T) {
 	if err := os.WriteFile(swaggerPath, []byte(fixtureSwagger), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(swaggerPath, outPath, "/web", "/api/v1"); err != nil {
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", false); err != nil {
 		t.Fatalf("Run 应自动创建输出目录: %v", err)
 	}
 	if _, err := os.Stat(outPath); err != nil {
 		t.Errorf("产物未写入嵌套目录: %v", err)
+	}
+}
+
+// TestRun_RawJSONBody 验证 --raw-json-body 打开后:body 顶层字段降级为 type:string +
+// JSONString:true,不再递归展开嵌套结构;同时 path/query 参数不受影响。
+func TestRun_RawJSONBody(t *testing.T) {
+	dir := t.TempDir()
+	swaggerPath := filepath.Join(dir, "swagger.json")
+	outPath := filepath.Join(dir, "tools_generated.go")
+	if err := os.WriteFile(swaggerPath, []byte(fixtureSwagger), 0o644); err != nil {
+		t.Fatalf("写 fixture 失败: %v", err)
+	}
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", true); err != nil {
+		t.Fatalf("Run 失败: %v", err)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("读产物失败: %v", err)
+	}
+	s := string(got)
+
+	// products_create(POST /web/products)的每个 body 字段都应是 string + JSONString:true。
+	// name 是 required 字段,校验它带上 JSONString: true。
+	if !strings.Contains(s, `Name: "name", In: "body", Type: "string", Desc: "名称", Required: true, JSONString: true`) {
+		t.Errorf("raw-json-body 下 name 应降级为 string+JSONString,got: %s", s)
+	}
+	// price 非必填,校验同样降级。
+	if !strings.Contains(s, `Name: "price", In: "body", Type: "string", Desc: "", Required: false, JSONString: true`) {
+		t.Errorf("raw-json-body 下 price 应降级为 string+JSONString,got: %s", s)
+	}
+	// 嵌套结构不应再展开:产物里不应出现 attrs 的子字段 color(Properties 渲染)。
+	if strings.Contains(s, `"color"`) || strings.Contains(s, `Properties: []swaggerMcp.ParamSpec{`) {
+		t.Errorf("raw-json-body 下不应展开嵌套 properties,got: %s", s)
+	}
+	// query 参数 page 应保持 integer,不受 body 降级影响。
+	if !strings.Contains(s, `Name: "page", In: "query", Type: "integer"`) {
+		t.Errorf("query 参数 page 应保持 integer 不受影响,got: %s", s)
+	}
+	// 降级参数不应带 JSONString: false(零值不渲染)。
+	if strings.Contains(s, `JSONString: false`) {
+		t.Errorf("零值 JSONString 不应渲染,got: %s", s)
+	}
+}
+
+// TestRun_RawJSONBody_NoProperties 验证 body schema 无可展开 properties 时,
+// raw-json-body 降级为单个名为 body 的 JSON 字符串入参兜底。
+func TestRun_RawJSONBody_NoProperties(t *testing.T) {
+	const noProps = `{
+  "swagger": "2.0",
+  "info": {"title": "t", "version": "1"},
+  "paths": {
+    "/web/raw": {
+      "post": {
+        "summary": "原始 body",
+        "parameters": [
+          {"name": "body", "in": "body", "required": true, "schema": {"type": "object"}}
+        ]
+      }
+    }
+  },
+  "definitions": {}
+}`
+	dir := t.TempDir()
+	swaggerPath := filepath.Join(dir, "swagger.json")
+	outPath := filepath.Join(dir, "out.go")
+	if err := os.WriteFile(swaggerPath, []byte(noProps), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", true); err != nil {
+		t.Fatalf("Run 失败: %v", err)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	if !strings.Contains(s, `Name: "body", In: "body", Type: "string"`) || !strings.Contains(s, `JSONString: true`) {
+		t.Errorf("无 properties 的 body 应降级为单个 body JSON 字符串入参,got: %s", s)
 	}
 }

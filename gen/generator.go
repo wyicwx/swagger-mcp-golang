@@ -39,6 +39,9 @@ type paramDef struct {
 	Properties []paramDef
 	// Items 描述 array 的单个元素结构,仅当 Type 为 array 时非空(对齐 JSON Schema items)。
 	Items *paramDef
+	// JSONString 标记该 body 参数为 JSON 字符串入参(由 --raw-json-body 全局降级产生),
+	// 渲染为 mcp.ParamSpec.JSONString。详见根包 ParamSpec.JSONString 注释。
+	JSONString bool
 }
 
 // maxBodySchemaDepth 是 body 嵌套结构体的最大展开深度。ExpandSpec 已把 $ref 内联,
@@ -47,7 +50,9 @@ const maxBodySchemaDepth = 3
 
 // Run 解析 swaggerPath 的 Swagger 2.0 文档,生成 MCP tool 声明到 outPath。
 // 路径前缀 /web/* 映射到 /api/v1/*(MCP 透传走 API 路由),tool 名据 path+method 启发式推导。
-func Run(swaggerPath, outPath, prefix, replacePrefix string) error {
+// rawJSONBody 为 true 时,所有 body 参数降级为 JSON 字符串入参(对 LLM 暴露 type:string,
+// handler 再 json.Unmarshal 还原),用于后端校验极严、结构化 schema 反而限制 LLM 发挥的场景。
+func Run(swaggerPath, outPath, prefix, replacePrefix string, rawJSONBody bool) error {
 	data, err := os.ReadFile(swaggerPath) //nolint:gosec // 路径来自命令行 flag,非外部可控输入
 	if err != nil {
 		return errors.Wrap(err, "读取 swagger 文档失败")
@@ -61,7 +66,7 @@ func Run(swaggerPath, outPath, prefix, replacePrefix string) error {
 		return errors.Wrap(err, "展开 $ref 失败")
 	}
 
-	defs, err := buildToolDefs(&doc, prefix, replacePrefix)
+	defs, err := buildToolDefs(&doc, prefix, replacePrefix, rawJSONBody)
 	if err != nil {
 		return err
 	}
@@ -87,7 +92,7 @@ func Run(swaggerPath, outPath, prefix, replacePrefix string) error {
 
 // buildToolDefs 遍历 paths × methods,产出按 (path, method 固定顺序) 排序的 tool 列表,
 // 并对重名 panic 保证全局唯一。
-func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string) ([]toolDef, error) {
+func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string, rawJSONBody bool) ([]toolDef, error) {
 	if doc.Paths == nil {
 		return nil, errors.New("swagger 文档缺少 paths")
 	}
@@ -110,7 +115,7 @@ func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string) ([]too
 				log.Printf("[gen-mcp-tools] 跳过 multipart/formData 接口 path=%q method=%q: 当前生成器不支持 formData 文件上传参数", apiPath, op.method)
 				continue
 			}
-			td := buildToolDef(doc, apiPath, op.method, op.operation)
+			td := buildToolDef(doc, apiPath, op.method, op.operation, rawJSONBody)
 			if seen[td.Name] {
 				return nil, errors.Newf("重复的 tool 名 %q(path=%s method=%s),命名规则需调整", td.Name, origPath, op.method)
 			}
@@ -150,7 +155,7 @@ func hasFormDataParam(op *spec.Operation) bool {
 
 // buildToolDef 由单个 operation 构建 toolDef,展开 path/query/body 参数。
 // root 为已 ExpandSpec 的 swagger 文档,供解析深层未内联的自引用 $ref(环检测截断处)。
-func buildToolDef(root *spec.Swagger, apiPath, method string, op *spec.Operation) toolDef {
+func buildToolDef(root *spec.Swagger, apiPath, method string, op *spec.Operation, rawJSONBody bool) toolDef {
 	td := toolDef{
 		Name:   toolName(apiPath, method),
 		Method: method,
@@ -159,7 +164,7 @@ func buildToolDef(root *spec.Swagger, apiPath, method string, op *spec.Operation
 	}
 	for _, p := range op.Parameters {
 		if p.In == "body" {
-			td.Params = append(td.Params, expandBody(root, p)...)
+			td.Params = append(td.Params, expandBody(root, p, rawJSONBody)...)
 			continue
 		}
 		pd, ok := buildParamDef(p)
@@ -186,8 +191,17 @@ func buildParamDef(p spec.Parameter) (paramDef, bool) {
 
 // expandBody 把 body 参数(经 ExpandSpec 已内联的)顶层 properties 展开为多个 in=body 参数;
 // 嵌套 object/array 经 expandSchema 递归展开其关联结构体的字段。properties 为空时告警(罕见)。
-func expandBody(root *spec.Swagger, p spec.Parameter) []paramDef {
+//
+// rawJSONBody 为 true 时走降级路径:每个顶层 body 字段不递归展开结构,而是渲染成单一
+// JSON 字符串入参(type:string + JSONString=true),对 LLM 隐藏内部结构,由运行期 handler
+// 还原。整段 body 无法逐字段展开(如 schema 无 properties 或为 array 根)时,降级为单个
+// 名为 body 的 JSON 字符串入参兜底,确保 LLM 仍有通道把完整请求体传进来。
+func expandBody(root *spec.Swagger, p spec.Parameter, rawJSONBody bool) []paramDef {
 	if p.Schema == nil || len(p.Schema.Properties) == 0 {
+		if rawJSONBody {
+			log.Printf("[gen-mcp-tools] body 参数 %q 无可展开 properties,降级为单个 JSON 字符串入参", p.Name)
+			return []paramDef{{Name: "body", In: "body", Type: "string", Desc: opDescRawBody(p), Required: true, JSONString: true}}
+		}
 		log.Printf("[gen-mcp-tools] body 参数 %q 无可展开 properties,跳过", p.Name)
 		return nil
 	}
@@ -197,9 +211,28 @@ func expandBody(root *spec.Swagger, p spec.Parameter) []paramDef {
 	}
 	out := make([]paramDef, 0, len(p.Schema.Properties))
 	for _, pp := range orderedProps(p.Schema.Properties) {
+		if rawJSONBody {
+			out = append(out, paramDef{
+				Name:       pp.name,
+				In:         "body",
+				Type:       "string",
+				Desc:       strings.TrimSpace(pp.schema.Description),
+				Required:   required[pp.name],
+				JSONString: true,
+			})
+			continue
+		}
 		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], 0))
 	}
 	return out
+}
+
+// opDescRawBody 为无可展开 properties 的 body 参数构造描述,用于 rawJSONBody 兜底入参。
+func opDescRawBody(p spec.Parameter) string {
+	if d := strings.TrimSpace(p.Description); d != "" {
+		return d
+	}
+	return "完整请求体"
 }
 
 // expandSchema 把单个 schema 字段递归展开为 paramDef,深度受 maxBodySchemaDepth 限制:
@@ -490,7 +523,7 @@ var GeneratedTools = []swaggerMcp.ToolSpec{
 // paramFields 渲染 ParamSpec 的字段列表(无外层花括号),供 param(值字面量)与 Items(指针字面量)
 // 共用。Properties 子元素是值字面量(用 param),Items 是单元素指针字面量(用 paramFields 套 &ParamSpec{})。
 // 元素间逗号由调用处的 range 追加;缩进交由 go/format 归一。
-const paramFieldsText = `Name: {{.Name | q}}, In: {{.In | q}}, Type: {{.Type | q}}, Desc: {{.Desc | q}}, Required: {{.Required}}{{if .Properties}}, Properties: []swaggerMcp.ParamSpec{
+const paramFieldsText = `Name: {{.Name | q}}, In: {{.In | q}}, Type: {{.Type | q}}, Desc: {{.Desc | q}}, Required: {{.Required}}{{if .JSONString}}, JSONString: true{{end}}{{if .Properties}}, Properties: []swaggerMcp.ParamSpec{
 {{- range .Properties}}
 {{template "param" .}},
 {{- end}}

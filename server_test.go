@@ -174,41 +174,79 @@ func TestInputSchema_JSONString(t *testing.T) {
 	}
 }
 
-// TestDecodeJSONString 验证 handler 对 JSONString 参数的字符串值做 json.Unmarshal 还原;
-// 非 JSONString 参数原样返回,JSONString 但传入非合法 JSON/非字符串时宽松回退为原值。
-func TestDecodeJSONString(t *testing.T) {
-	// 非 JSONString:原样返回。
-	got := decodeJSONString(ParamSpec{In: "body", Type: "object"}, map[string]any{"a": 1})
+// TestDecodeBodyParam 验证 decodeBodyParam 按 ParamSpec 结构树递归还原 body 值:
+//   - JSONString 字段:json.Unmarshal 还原字符串值。
+//   - 非 JSONString 自由 object(无 properties):原样返回。
+//   - object 带 properties:逐字段按子 ParamSpec 递归还原(嵌套深处的 JSONString 也被还原)。
+//   - array 带 items:对每个元素按 items 递归还原。
+// 宽松回退:非合法 JSON、非字符串原样透传,交由后端/ResponseHandler 反馈。
+func TestDecodeBodyParam(t *testing.T) {
+	// 非 JSONString 的自由 object(无 properties):原样返回。
+	got := decodeBodyParam(ParamSpec{In: "body", Type: "object"}, map[string]any{"a": 1})
 	if !reflect.DeepEqual(got, map[string]any{"a": 1}) {
-		t.Errorf("非 JSONString 参数应原样返回,got: %v", got)
+		t.Errorf("非 JSONString 自由 object 应原样返回,got: %v", got)
 	}
 
 	jsonParam := ParamSpec{In: "body", JSONString: true}
 
 	// 合法 JSON 字符串:还原为结构。
-	got = decodeJSONString(jsonParam, `{"name":"x","qty":2}`)
+	got = decodeBodyParam(jsonParam, `{"name":"x","qty":2}`)
 	want := map[string]any{"name": "x", "qty": float64(2)}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("JSONString 合法 JSON 应还原为 map,got: %v want %v", got, want)
 	}
 
 	// JSON 数组字符串:还原为 slice。
-	got = decodeJSONString(jsonParam, `[1,2,3]`)
+	got = decodeBodyParam(jsonParam, `[1,2,3]`)
 	if !reflect.DeepEqual(got, []any{float64(1), float64(2), float64(3)}) {
 		t.Errorf("JSON 数组应还原为 slice,got: %v", got)
 	}
 
 	// 非合法 JSON:宽松回退为原字符串。
-	got = decodeJSONString(jsonParam, "not-a-json")
+	got = decodeBodyParam(jsonParam, "not-a-json")
 	if got != "not-a-json" {
 		t.Errorf("非合法 JSON 应原样透传,got: %v", got)
 	}
 
 	// 传入非字符串(LLM 直接传了对象):原样透传。
 	obj := map[string]any{"k": "v"}
-	got = decodeJSONString(jsonParam, obj)
+	got = decodeBodyParam(jsonParam, obj)
 	if !reflect.DeepEqual(got, obj) {
 		t.Errorf("非字符串值应原样透传,got: %v", got)
+	}
+
+	// 嵌套递归:object 带 properties,其中 extras 为 JSONString 字段(埋在树里)需被还原。
+	nested := ParamSpec{In: "body", Type: "object", Properties: []ParamSpec{
+		{Name: "name", In: "body", Type: "string"},
+		{Name: "extras", In: "body", Type: "string", JSONString: true}, // 嵌套降级点
+	}}
+	got = decodeBodyParam(nested, map[string]any{
+		"name":   "x",
+		"extras": `{"color":"red","size":42}`, // 字符串,应还原为 map
+	})
+	wantNested := map[string]any{
+		"name":   "x",
+		"extras": map[string]any{"color": "red", "size": float64(42)},
+	}
+	if !reflect.DeepEqual(got, wantNested) {
+		t.Errorf("嵌套 JSONString 字段应递归还原,got: %v want %v", got, wantNested)
+	}
+
+	// 嵌套递归:array 带 items,元素为 object,其 inner 为 JSONString 字段需被还原。
+	arrParam := ParamSpec{In: "body", Type: "array", Items: &ParamSpec{In: "body", Type: "object", Properties: []ParamSpec{
+		{Name: "sku", In: "body", Type: "string"},
+		{Name: "inner", In: "body", Type: "string", JSONString: true},
+	}}}
+	got = decodeBodyParam(arrParam, []any{
+		map[string]any{"sku": "A", "inner": `{"k":1}`},
+		map[string]any{"sku": "B", "inner": "bad"}, // 非合法 JSON:宽松回退原值
+	})
+	wantArr := []any{
+		map[string]any{"sku": "A", "inner": map[string]any{"k": float64(1)}},
+		map[string]any{"sku": "B", "inner": "bad"},
+	}
+	if !reflect.DeepEqual(got, wantArr) {
+		t.Errorf("array 元素内嵌套 JSONString 应递归还原,got: %v want %v", got, wantArr)
 	}
 }
 

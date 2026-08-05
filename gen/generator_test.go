@@ -330,8 +330,9 @@ func TestRunCreatesOutputDir(t *testing.T) {
 }
 
 // TestRun_RawJSONBody 验证 --raw-json-body 打开后的「选择性降级」:仅 array 无 items、
-// object 无 properties(含 $ref 展开后仍无结构)的字段降级为 type:string + JSONString:true 并在
-// desc 追加原始类型提示;其余字段(基础类型、有 items 的 array、有 properties 的 object)保持结构化。
+// object 无 properties(含无显式类型的 free-form)的字段降级为 type:string + JSONString:true;
+// 其余字段(基础类型、有 items 的 array、有 properties 的 object)保持结构化。降级字段只保留
+// 原始 desc,「传入完整 JSON 字符串」提示由运行期 toInputOp 统一追加。
 func TestRun_RawJSONBody(t *testing.T) {
 	const sw = `{
   "swagger": "2.0",
@@ -413,6 +414,83 @@ func TestRun_RawJSONBody(t *testing.T) {
 	// 降级参数不应带 JSONString: false(零值不渲染)。
 	if strings.Contains(s, `JSONString: false`) {
 		t.Errorf("零值 JSONString 不应渲染,got: %s", s)
+	}
+}
+
+// TestRun_RawJSONBody_Nested 验证降级判定递归进任意嵌套深度:有结构的 object/array 保持展开,
+// 但其内部任意深度的「array 无 items / object 无 properties」子字段应被降级为 JSON 字符串入参。
+func TestRun_RawJSONBody_Nested(t *testing.T) {
+	const sw = `{
+  "swagger": "2.0",
+  "info": {"title": "t", "version": "1"},
+  "paths": {
+    "/web/order": {
+      "post": {
+        "summary": "下单",
+        "parameters": [{"name": "body", "in": "body", "required": true, "schema": {"$ref": "#/definitions/Order"}}]
+      }
+    }
+  },
+  "definitions": {
+    "Order": {
+      "type": "object",
+      "required": ["items"],
+      "properties": {
+        "name":     {"type": "string"},
+        "items":    {"type": "array", "description": "明细", "items": {"$ref": "#/definitions/Line"}},
+        "metadata": {"type": "object", "description": "元数据"}
+      }
+    },
+    "Line": {
+      "type": "object",
+      "required": ["sku"],
+      "properties": {
+        "sku":    {"type": "string"},
+        "extras": {"type": "object", "description": "扩展属性"},
+        "flags":  {"type": "array", "description": "标记位"}
+      }
+    }
+  }
+}`
+	dir := t.TempDir()
+	swaggerPath := filepath.Join(dir, "swagger.json")
+	outPath := filepath.Join(dir, "out.go")
+	if err := os.WriteFile(swaggerPath, []byte(sw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(swaggerPath, outPath, "/web", "/api/v1", true); err != nil {
+		t.Fatalf("Run 失败: %v", err)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+
+	// 顶层无定义字段降级:metadata(object 无 properties)→ string + JSONString:true。
+	if !strings.Contains(s, `Name: "metadata", In: "body", Type: "string", Desc: "元数据", Required: false, JSONString: true`) {
+		t.Errorf("顶层 metadata 无 properties 应降级,got: %s", s)
+	}
+	// 顶层 name 标量保持。
+	if !strings.Contains(s, `Name: "name", In: "body", Type: "string", Desc: "", Required: false`) {
+		t.Errorf("顶层 name 标量应保持,got: %s", s)
+	}
+
+	// 嵌套降级:items 是有结构的 array(保留),其元素 Line 展开后,内部的 extras(object 无
+	// properties)、flags(array 无 items)应被降级为 JSON 字符串入参,埋在 items 树里。
+	if !strings.Contains(s, `Name: "extras", In: "body", Type: "string", Desc: "扩展属性", Required: false, JSONString: true`) {
+		t.Errorf("嵌套 extras 无 properties 应降级,got: %s", s)
+	}
+	if !strings.Contains(s, `Name: "flags", In: "body", Type: "string", Desc: "标记位", Required: false, JSONString: true`) {
+		t.Errorf("嵌套 flags 无 items 应降级,got: %s", s)
+	}
+	// items 元素里的标量 sku 应保持结构化。
+	if !strings.Contains(s, `Name: "sku", In: "body", Type: "string", Desc: "", Required: true`) {
+		t.Errorf("嵌套 sku 标量应保持结构化,got: %s", s)
+	}
+	// items 本身应保留为 array(有 items 不降级)。
+	if !strings.Contains(s, `Name: "items", In: "body", Type: "array", Desc: "明细", Required: true`) {
+		t.Errorf("items 有元素结构应保持 array 不降级,got: %s", s)
 	}
 }
 

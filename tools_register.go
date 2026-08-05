@@ -100,8 +100,8 @@ type toolInputSchema struct {
 }
 
 type toolInputProp struct {
-	Type        string                   `json:"type"`
-	Description string                   `json:"description,omitempty"`
+	Type        string `json:"type"`
+	Description string `json:"description,omitempty"`
 	// Properties 描述 object 的字段(对齐 JSON Schema properties);array 不用此字段。
 	Properties map[string]toolInputProp `json:"properties,omitempty"`
 	// Items 描述 array 的单个元素(对齐 JSON Schema items);object 不用此字段。
@@ -164,6 +164,13 @@ func jsonStringDesc(desc string) string {
 // handler 返回通用透传 handler:闭包捕获 baseURL 与响应处理 handle,从 Arguments 取参 → 填 path
 // 占位 / 拼 query / 聚 body,委托 callBackend 回环 /api/v1/*。无 body 参数时传 untyped nil,避免
 // forward 把持有 map 类型的 nil interface 误判为非 nil 而发送空请求体。
+//
+// body 参数分两种:
+//   - 整体 body(expandBody 兜底:整段 schema 无 properties 时生成的单个名为 body、JSONString 的
+//     参数):其还原值直接作为整个请求体,不再以参数名为 key 包一层(否则后端会收到 {"body":{...}})。
+//   - 请求体的一个字段(逐字段展开):聚进 body map,key 为字段名。
+//
+// 字段值经 decodeBodyParam 按参数树递归还原(覆盖任意嵌套深度的 JSONString 字段)。
 func (ts ToolSpec) handler(baseURL string, handle ResponseHandler) mcpsdk.ToolHandler {
 	return func(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
 		var args map[string]any
@@ -175,6 +182,7 @@ func (ts ToolSpec) handler(baseURL string, handle ResponseHandler) mcpsdk.ToolHa
 		path := ts.Path
 		q := url.Values{}
 		body := make(map[string]any)
+		var wholeBody any // 整体 body 参数(expandBody 兜底)的还原值,非 nil 时直接作为请求体
 		for _, p := range ts.Params {
 			v, ok := args[p.Name]
 			if !ok {
@@ -186,12 +194,20 @@ func (ts ToolSpec) handler(baseURL string, handle ResponseHandler) mcpsdk.ToolHa
 			case "query":
 				q.Set(p.Name, fmt.Sprint(v))
 			case "body":
-				body[p.Name] = decodeJSONString(p, v)
+				if isWholeBodyParam(ts.Params, p) {
+					// 整体 body:还原值直接作请求体,不包参数名 key。
+					wholeBody = decodeBodyParam(p, v)
+				} else {
+					body[p.Name] = decodeBodyParam(p, v)
+				}
 			}
 		}
 
 		var bodyArg any
-		if len(body) > 0 {
+		switch {
+		case wholeBody != nil:
+			bodyArg = wholeBody
+		case len(body) > 0:
 			bodyArg = body
 		}
 
@@ -199,21 +215,62 @@ func (ts ToolSpec) handler(baseURL string, handle ResponseHandler) mcpsdk.ToolHa
 	}
 }
 
-// decodeJSONString 处理 JSONString 标记的 body 参数:LLM 按字符串 schema 传入了一段 JSON 文本,
-// 这里 json.Unmarshal 还原成真实结构(map/slice/标量)后透传给后端,使后端收到的是正常 JSON 请求体。
-// 非 JSONString 参数原样返回;JSONString 但传入的不是合法 JSON(或非字符串)时宽松回退为原值,
-// 交由后端校验或 ResponseHandler 反馈——不在本层硬报错,避免协议级失败阻断 LLM 自我纠正。
-func decodeJSONString(p ParamSpec, v any) any {
-	if !p.JSONString {
-		return v
+// isWholeBodyParam 判断 body 参数是否代表「整个请求体」(而非请求体的一个字段):仅当该 tool 的
+// body 参数恰好一个、名为 body 且 JSONString=true 时成立。对应 expandBody 对「整段 schema 无
+// properties」的兜底降级——这种参数还原后是完整请求体,不能以参数名为 key 包一层。
+func isWholeBodyParam(params []ParamSpec, p ParamSpec) bool {
+	var bodyCount int
+	for _, x := range params {
+		if x.In == "body" {
+			bodyCount++
+		}
 	}
-	s, ok := v.(string)
-	if !ok {
-		return v // LLM 传了非字符串(如直接传了对象),原样透传
+	return bodyCount == 1 && p.Name == "body" && p.JSONString
+}
+
+// decodeBodyParam 按 ParamSpec 的结构树递归还原 LLM 传入的 body 值,使后端收到正常 JSON 请求体:
+//   - JSONString 字段:LLM 按字符串 schema 传入了一段 JSON 文本,json.Unmarshal 还原成真实结构。
+//   - object(带 Properties):值应是 map,逐字段按对应子 ParamSpec 递归还原。
+//   - array(带 Items):值应是 slice,对每个元素按 Items 的 ParamSpec 递归还原。
+//   - 其余(标量等):原样返回。
+//
+// 递归是关键:降级点可能出现在任意嵌套深度(生成器据 rawJSONBody 递归标记),故本函数必须沿
+// properties/items 一路下钻,把树里埋着的 JSONString 字符串值逐个还原。还原失败(非合法 JSON、
+// 类型不符)时宽松回退为原值,交由后端校验或 ResponseHandler 反馈——不在本层硬报错,避免协议级
+// 失败阻断 LLM 自我纠正。
+func decodeBodyParam(p ParamSpec, v any) any {
+	if p.JSONString {
+		s, ok := v.(string)
+		if !ok {
+			return v // LLM 传了非字符串(如直接传了对象),原样透传
+		}
+		var decoded any
+		if err := json.Unmarshal([]byte(s), &decoded); err != nil {
+			return v // 非合法 JSON:原样透传,让后端/ResponseHandler 反馈
+		}
+		return decoded
 	}
-	var decoded any
-	if err := json.Unmarshal([]byte(s), &decoded); err != nil {
-		return v // 非合法 JSON:原样透传,让后端/ResponseHandler 反馈
+
+	switch m := v.(type) {
+	case map[string]any:
+		if len(p.Properties) == 0 {
+			return v // 无结构描述的自由 object,原样透传(整体降级等场景)
+		}
+		for _, sub := range p.Properties {
+			if val, ok := m[sub.Name]; ok {
+				m[sub.Name] = decodeBodyParam(sub, val)
+			}
+		}
+		return m
+	case []any:
+		if p.Items == nil {
+			return v // 无元素结构描述的 array,原样透传
+		}
+		for i, elem := range m {
+			m[i] = decodeBodyParam(*p.Items, elem)
+		}
+		return m
+	default:
+		return v // 标量等:原样透传
 	}
-	return decoded
 }

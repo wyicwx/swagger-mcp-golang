@@ -192,13 +192,12 @@ func buildParamDef(p spec.Parameter) (paramDef, bool) {
 // expandBody 把 body 参数(经 ExpandSpec 已内联的)顶层 properties 展开为多个 in=body 参数;
 // 嵌套 object/array 经 expandSchema 递归展开其关联结构体的字段。properties 为空时告警(罕见)。
 //
-// rawJSONBody 为 true 时走「选择性降级」:只对「无法用结构化 schema 描述清楚」的字段降级——
-//   - array 但无 items:元素结构未知,降级为 JSON 字符串入参(type:string + JSONString=true)。
-//   - object 但无 properties:字段集合未知(free-form/任意对象),同样降级。
-//   - 其余(基础类型、有 items 的 array、有 properties 的 object):保持结构化入参。
+// rawJSONBody 为 true 时,降级判定下沉到 expandSchema 的每个字段入口(含任意嵌套深度):array
+// 无 items / object 无 properties(含无显式类型的 free-form)的字段降级为 JSON 字符串入参
+// (type:string + JSONString=true),保留其外层有结构的父节点。降级字段对 LLM 暴露为单一 JSON 字符串,
+// 由运行期 toInputProp 据标记统一追加「传入完整 JSON 字符串」提示、handler 按参数树递归还原后透传;
+// 生成期只保留原始 desc,不再重复提示。
 //
-// 降级字段对 LLM 暴露为单一 JSON 字符串,由运行期 toInputProp 据标记统一追加「传入完整 JSON
-// 字符串」提示、handler 还原后透传;生成期只保留原始 desc,不再重复提示。
 // 整段 body 无法逐字段展开(如 schema 无 properties 或为 array 根)时,降级为单个名为 body 的
 // JSON 字符串入参兜底,确保 LLM 仍有通道把完整请求体传进来。
 func expandBody(root *spec.Swagger, p spec.Parameter, rawJSONBody bool) []paramDef {
@@ -216,25 +215,8 @@ func expandBody(root *spec.Swagger, p spec.Parameter, rawJSONBody bool) []paramD
 	}
 	out := make([]paramDef, 0, len(p.Schema.Properties))
 	for _, pp := range orderedProps(p.Schema.Properties) {
-		if rawJSONBody {
-			// 顶层字段可能是 $ref(如 meta),先解析拿到真实 schema 再判降级。
-			resolved := resolveSchemaRef(root, pp.schema)
-			if rawJSONDegradeKind(resolved) {
-				// array 无 items / object 无 properties:降级为 JSON 字符串入参,desc 保留原值
-				// (运行期 toInputProp 据 JSONString 标记统一追加「传入完整 JSON 字符串」提示)。
-				out = append(out, paramDef{
-					Name:       pp.name,
-					In:         "body",
-					Type:       "string",
-					Desc:       strings.TrimSpace(resolved.Description),
-					Required:   required[pp.name],
-					JSONString: true,
-				})
-				continue
-			}
-		}
-		// 其余字段(含 rawJSONBody 关闭时的全部):走结构化展开。
-		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], 0))
+		// 顶层字段统一走 expandSchema:rawJSONBody 时它会在入口判降级,决定降级或递归展开。
+		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], 0, rawJSONBody))
 	}
 	return out
 }
@@ -273,14 +255,33 @@ func opDescRawBody(p spec.Parameter) string {
 //     元素为标量 → Type=array 且 Properties 置空;无 Items → 标量回退。
 //   - 标量:沿用 mapType,Properties 置空。
 //
+// rawJSONBody 为 true 时,在解析 $ref 后、深度判定前先查 rawJSONDegradeKind:命中(array 无
+// items / object 无 properties,任意嵌套深度都查)则把该字段降级为 JSON 字符串入参(type:string
+// + JSONString=true),不再递归——既覆盖顶层字段,也覆盖 object properties 的子字段与 array items
+// 的元素。其余字段保持原递归逻辑。
+//
 // ExpandSpec 对自引用结构(如 contracts.ProductAttribute 引用自身)在深层位置会保留 $ref 不内联
 // (环检测截断),入口先 resolveSchemaRef 解析为目标 schema 再展开;递归靠 maxBodySchemaDepth 截断。
 // name 为字段名,in 固定为 body;depth 为当前嵌套深度(顶层字段从 0 起)。
-func expandSchema(root *spec.Swagger, name string, s spec.Schema, required bool, depth int) paramDef {
+func expandSchema(root *spec.Swagger, name string, s spec.Schema, required bool, depth int, rawJSONBody bool) paramDef {
 	// 解析未内联的 $ref(深层自引用环检测截断处),拿到真实 schema 再继续。
 	s = resolveSchemaRef(root, s)
-	t := schemaType(s)
 	desc := strings.TrimSpace(s.Description)
+
+	// rawJSONBody 降级(在深度判定前,优先于越界兜底):命中即降级为 JSON 字符串入参,不递归。
+	// 运行期 toInputProp 据 JSONString 标记统一追加「传入完整 JSON 字符串」提示。
+	if rawJSONBody && rawJSONDegradeKind(s) {
+		return paramDef{
+			Name:       name,
+			In:         "body",
+			Type:       "string",
+			Desc:       desc,
+			Required:   required,
+			JSONString: true,
+		}
+	}
+
+	t := schemaType(s)
 
 	// 深度上限兜底:越界的 object/array 降级为不透明类型,不再递归。
 	if depth >= maxBodySchemaDepth && (t == "object" || t == "array") {
@@ -302,7 +303,7 @@ func expandSchema(root *spec.Swagger, name string, s spec.Schema, required bool,
 			Type:       "object",
 			Desc:       desc,
 			Required:   required,
-			Properties: expandObjectProps(root, s, depth),
+			Properties: expandObjectProps(root, s, depth, rawJSONBody),
 		}
 	case "array":
 		item, ok := arrayItemSchema(s)
@@ -312,7 +313,7 @@ func expandSchema(root *spec.Swagger, name string, s spec.Schema, required bool,
 		}
 		// 元素 schema(可能带未内联的自引用 $ref,先解析)。展开为元素的 paramDef,挂在 Items 上,
 		// 对齐 JSON Schema:array 的元素结构用 items 描述,而非 properties。
-		itemDef := expandSchema(root, "", resolveSchemaRef(root, item), false, depth)
+		itemDef := expandSchema(root, "", resolveSchemaRef(root, item), false, depth, rawJSONBody)
 		return paramDef{
 			Name:     name,
 			In:       "body",
@@ -343,7 +344,7 @@ func resolveSchemaRef(root *spec.Swagger, s spec.Schema) spec.Schema {
 
 // expandObjectProps 展开 schema 的顶层 properties 为 paramDef 列表,带 Required 标记。
 // schema 无 properties(空 object 定义)时返回 nil。
-func expandObjectProps(root *spec.Swagger, s spec.Schema, depth int) []paramDef {
+func expandObjectProps(root *spec.Swagger, s spec.Schema, depth int, rawJSONBody bool) []paramDef {
 	if len(s.Properties) == 0 {
 		return nil
 	}
@@ -353,7 +354,7 @@ func expandObjectProps(root *spec.Swagger, s spec.Schema, depth int) []paramDef 
 	}
 	out := make([]paramDef, 0, len(s.Properties))
 	for _, pp := range orderedProps(s.Properties) {
-		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], depth+1))
+		out = append(out, expandSchema(root, pp.name, pp.schema, required[pp.name], depth+1, rawJSONBody))
 	}
 	return out
 }

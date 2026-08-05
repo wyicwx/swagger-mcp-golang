@@ -180,3 +180,102 @@ func textOf(res *mcpsdk.CallToolResult) string {
 	}
 	return ""
 }
+
+// TestHandler_WholeBodyParam 验证「整体 body 参数」(expandBody 兜底:整段 schema 无 properties
+// 生成的单个名为 body、JSONString 的参数)的还原值直接作为整个请求体,不再以参数名为 key 包一层;
+// 且 LLM 传的 JSON 文本被 json.Unmarshal 还原成结构后透传。
+func TestHandler_WholeBodyParam(t *testing.T) {
+	var gotBody map[string]any
+	srv := withBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"ok": true}})
+	})
+
+	// 整体 body:唯一 body 参数,名为 body,JSONString=true。
+	ts := ToolSpec{
+		Name:   "raw_create",
+		Method: http.MethodPost,
+		Path:   "/api/v1/raw",
+		Params: []ParamSpec{{Name: "body", In: "body", Type: "string", JSONString: true, Required: true}},
+	}
+	h := ts.handler(srv.URL, nil)
+
+	res, err := h(context.WithValue(context.Background(), tokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
+		Params: &mcpsdk.CallToolParamsRaw{
+			Arguments: json.RawMessage(`{"body":"{\"name\":\"x\",\"qty\":2}"}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected success, got error: %s", textOf(res))
+	}
+	// 后端应收到 {name,qty} —— 不应有 "body" 这一层包裹。
+	if _, wrapped := gotBody["body"]; wrapped {
+		t.Errorf("整体 body 不应以参数名 key 包裹,got: %v", gotBody)
+	}
+	if gotBody["name"] != "x" || gotBody["qty"] != float64(2) {
+		t.Errorf("请求体应含还原后的 name/qty,got: %v", gotBody)
+	}
+}
+
+// TestHandler_NestedJSONStringFields 验证逐字段 body 下,嵌套在 ParamSpec 结构树任意深度的
+// JSONString 子字段被递归还原:object 里的 extras、array 元素里的 inner 均从字符串还原为结构。
+func TestHandler_NestedJSONStringFields(t *testing.T) {
+	var gotBody map[string]any
+	srv := withBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"ok": true}})
+	})
+
+	ts := ToolSpec{
+		Name:   "order_create",
+		Method: http.MethodPost,
+		Path:   "/api/v1/orders",
+		Params: []ParamSpec{
+			{Name: "name", In: "body", Type: "string"},
+			{Name: "extras", In: "body", Type: "string", JSONString: true, Desc: "扩展属性"}, // 顶层降级
+			{Name: "rows", In: "body", Type: "array", Items: &ParamSpec{ // array 元素内嵌套降级
+				Name: "", In: "body", Type: "object", Properties: []ParamSpec{
+					{Name: "sku", In: "body", Type: "string"},
+					{Name: "inner", In: "body", Type: "string", JSONString: true},
+				},
+			}},
+		},
+	}
+	h := ts.handler(srv.URL, nil)
+
+	res, err := h(context.WithValue(context.Background(), tokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
+		Params: &mcpsdk.CallToolParamsRaw{
+			Arguments: json.RawMessage(`{
+				"name": "o1",
+				"extras": "{\"color\":\"red\"}",
+				"rows": [{"sku":"A","inner":"{\"k\":1}"}, {"sku":"B","inner":"bad"}]
+			}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected success, got error: %s", textOf(res))
+	}
+	// extras 字符串应还原为 map。
+	if ex, _ := gotBody["extras"].(map[string]any); ex["color"] != "red" {
+		t.Errorf("嵌套 extras 应还原为 map,got: %v", gotBody["extras"])
+	}
+	// rows[0].inner 还原为 map;rows[1].inner 非合法 JSON,宽松回退原字符串。
+	rows, _ := gotBody["rows"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("rows 长度应为 2,got: %d", len(rows))
+	}
+	r0, _ := rows[0].(map[string]any)
+	if inner, _ := r0["inner"].(map[string]any); inner["k"] != float64(1) {
+		t.Errorf("rows[0].inner 应还原为 map,got: %v", r0["inner"])
+	}
+	r1, _ := rows[1].(map[string]any)
+	if r1["inner"] != "bad" {
+		t.Errorf("rows[1].inner 非合法 JSON 应原样透传,got: %v", r1["inner"])
+	}
+}

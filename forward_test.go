@@ -3,8 +3,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -35,7 +37,7 @@ func TestForward_ForwardsTokenAndPath(t *testing.T) {
 		})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", nil, srv.URL, http.MethodGet, "/api/v1/products", "page=1&page_size=20", nil)
+	res, err := forward(context.Background(), "sk_live_test", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "page=1&page_size=20", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -61,7 +63,7 @@ func TestForward_BackendError(t *testing.T) {
 		})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	res, err := forward(context.Background(), "sk_live_test", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -83,7 +85,7 @@ func TestForward_PostBody(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"id": 9}})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", nil, srv.URL, http.MethodPost, "/api/v1/products", "",
+	res, err := forward(context.Background(), "sk_live_test", nil, nil, srv.URL, http.MethodPost, "/api/v1/products", "",
 		map[string]any{"name": "Gadget", "price": 12.5})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -108,7 +110,7 @@ func TestForward_ForwardsClientIP(t *testing.T) {
 	})
 
 	ctx := WithClientIP(context.Background(), "203.0.113.9")
-	res, err := forward(ctx, "sk_live_test", nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	res, err := forward(ctx, "sk_live_test", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -128,7 +130,7 @@ func TestForward_NoClientIPHeaderWhenAbsent(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
 	})
 
-	if _, err := forward(context.Background(), "sk_live_test", nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
+	if _, err := forward(context.Background(), "sk_live_test", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if gotIP != "" {
@@ -155,7 +157,7 @@ func TestForward_CustomResponseHandler(t *testing.T) {
 		return "custom-text", true // 故意把失败判成成功
 	}
 
-	res, err := forward(context.Background(), "sk_live_test", handle, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	res, err := forward(context.Background(), "sk_live_test", handle, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -181,6 +183,81 @@ func textOf(res *mcpsdk.CallToolResult) string {
 	return ""
 }
 
+// TestForward_LoggerCallback 验证注入 ForwardLogger 后,forward 在请求发出前以完整快照回调:
+// 含 method/完整 URL(带 query)/headers(含 Authorization、Content-Type、X-Real-IP)/body;
+// nil logger 时静默不报错(向后兼容)。
+func TestForward_LoggerCallback(t *testing.T) {
+	var got ForwardRequestInfo
+	var called bool
+	logger := func(_ context.Context, info ForwardRequestInfo) {
+		called = true
+		got = info
+	}
+	srv := withBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
+	})
+
+	ctx := WithClientIP(context.Background(), "203.0.113.7")
+	_, err := forward(ctx, "sk_secret", nil, logger, srv.URL, http.MethodPost, "/api/v1/products", "k=v",
+		map[string]any{"name": "Gadget"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !called {
+		t.Fatal("ForwardLogger 未被回调")
+	}
+	if got.Method != http.MethodPost {
+		t.Errorf("Method = %q, want POST", got.Method)
+	}
+	wantURL := strings.TrimSuffix(srv.URL, "/") + "/api/v1/products?k=v"
+	if got.URL != wantURL {
+		t.Errorf("URL = %q, want %q", got.URL, wantURL)
+	}
+	if got.Headers.Get("Authorization") != "Bearer sk_secret" {
+		t.Errorf("Authorization = %q, want Bearer sk_secret", got.Headers.Get("Authorization"))
+	}
+	if got.Headers.Get("Content-Type") != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got.Headers.Get("Content-Type"))
+	}
+	if got.Headers.Get("X-Real-IP") != "203.0.113.7" {
+		t.Errorf("X-Real-IP = %q, want 203.0.113.7", got.Headers.Get("X-Real-IP"))
+	}
+	if !strings.Contains(string(got.Body), `"name":"Gadget"`) {
+		t.Errorf("Body = %s, want contain name=Gadget", got.Body)
+	}
+
+	// nil logger 静默:不报错、不回调。
+	if _, err := forward(ctx, "sk_secret", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
+		t.Fatalf("nil logger 不应报错: %v", err)
+	}
+}
+
+// TestForward_DefaultLoggerRedactsToken 验证 DefaultForwardLogger 把 Authorization 脱敏为 "Bearer ***",
+// 避免明文 token 落入日志。
+func TestForward_DefaultLoggerRedactsToken(t *testing.T) {
+	var out strings.Builder
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	srv := withBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
+	})
+
+	_, err := forward(context.Background(), "sk_super_secret", nil, DefaultForwardLogger, srv.URL,
+		http.MethodGet, "/api/v1/products", "", nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	logged := out.String()
+	if strings.Contains(logged, "sk_super_secret") {
+		t.Errorf("日志泄露了明文 token: %s", logged)
+	}
+	if !strings.Contains(logged, "/api/v1/products") {
+		t.Errorf("日志应含 URL,got: %s", logged)
+	}
+}
+
 // TestHandler_WholeBodyParam 验证「整体 body 参数」(expandBody 兜底:整段 schema 无 properties
 // 生成的单个名为 body、JSONString 的参数)的还原值直接作为整个请求体,不再以参数名为 key 包一层;
 // 且 LLM 传的 JSON 文本被 json.Unmarshal 还原成结构后透传。
@@ -198,7 +275,7 @@ func TestHandler_WholeBodyParam(t *testing.T) {
 		Path:   "/api/v1/raw",
 		Params: []ParamSpec{{Name: "body", In: "body", Type: "string", JSONString: true, Required: true}},
 	}
-	h := ts.handler(srv.URL, nil)
+	h := ts.handler(srv.URL, nil, nil)
 
 	res, err := h(context.WithValue(context.Background(), tokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
 		Params: &mcpsdk.CallToolParamsRaw{
@@ -244,7 +321,7 @@ func TestHandler_NestedJSONStringFields(t *testing.T) {
 			}},
 		},
 	}
-	h := ts.handler(srv.URL, nil)
+	h := ts.handler(srv.URL, nil, nil)
 
 	res, err := h(context.WithValue(context.Background(), tokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
 		Params: &mcpsdk.CallToolParamsRaw{

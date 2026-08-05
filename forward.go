@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -40,14 +41,47 @@ func DefaultResponseHandler(_ context.Context, body []byte, statusCode int) (str
 	return string(br.Data), true
 }
 
+// DefaultForwardLogger 是 ForwardLogger 的开箱实现:用标准 log 包把完整转发请求打印到标准日志。
+// 作为 Config.ForwardLogger 的便捷默认;调用方可据此改为自有日志库。
+// 注意:为避免泄露,Authorization 头的 Bearer token 被脱敏为 "Bearer ***"。
+func DefaultForwardLogger(_ context.Context, info ForwardRequestInfo) {
+	var bodyTail string
+	if info.Body != nil {
+		bodyTail = " body=" + string(info.Body)
+	}
+	log.Printf("[mcp-forward] %s %s%s%s",
+		info.Method, info.URL, redactedHeaders(info.Headers), bodyTail)
+}
+
+// redactedHeaders 把请求头渲染为 " h1=v1 h2=v2" 形式,Authorization 的值脱敏为 "***"。
+func redactedHeaders(h http.Header) string {
+	if len(h) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for k, vs := range h {
+		for _, v := range vs {
+			if http.CanonicalHeaderKey(k) == "Authorization" {
+				v = "***"
+			}
+			b.WriteString(" ")
+			b.WriteString(k)
+			b.WriteString("=")
+			b.WriteString(v)
+		}
+	}
+	return b.String()
+}
+
 // callBackend 从 context 取出鉴权 middleware 注入的 token,委托 forward 执行透传。
 // handle 决定如何把后端响应转成回传 LLM 的文本;nil 时用 DefaultResponseHandler。
-func callBackend(ctx context.Context, handle ResponseHandler, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
+// logger 在请求即将发出前回调以打印完整转发信息;nil 时不打印。
+func callBackend(ctx context.Context, handle ResponseHandler, logger ForwardLogger, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
 	token := tokenFromContext(ctx)
 	if token == "" {
 		return nil, errors.New("missing API key in context (auth middleware did not run?)")
 	}
-	return forward(ctx, token, handle, baseURL, method, path, rawQuery, body)
+	return forward(ctx, token, handle, logger, baseURL, method, path, rawQuery, body)
 }
 
 // forward 以 token 作为 Bearer 凭据,回环调用 baseURL+path 的后端接口。
@@ -55,13 +89,16 @@ func callBackend(ctx context.Context, handle ResponseHandler, baseURL, method, p
 // 抽离自 callBackend 以便独立测试(仅需 context.Context + token,不依赖 MCP 框架 API)。
 // 响应体读完后交给 handle 判定成败并取回文本:ok=true 构造正常结果,ok=false 构造 isError 结果。
 // 仅在 HTTP 层面出错(构造/发送请求、读响应体)时返回 Go error。
-func forward(ctx context.Context, token string, handle ResponseHandler, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
+// logger 在请求发出前回调,传入完整请求快照(method/URL/headers/body);nil 时不打印。
+func forward(ctx context.Context, token string, handle ResponseHandler, logger ForwardLogger, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
 	var bodyReader io.Reader
+	var bodyBytes []byte
 	if body != nil {
 		buf, err := json.Marshal(body)
 		if err != nil {
 			return nil, errors.Wrap(err, "序列化请求体失败")
 		}
+		bodyBytes = buf
 		bodyReader = bytes.NewReader(buf)
 	}
 
@@ -80,6 +117,16 @@ func forward(ctx context.Context, token string, handle ResponseHandler, baseURL,
 	}
 	if ip := ClientIPFromContext(ctx); ip != "" {
 		req.Header.Set("X-Real-IP", ip) // 透传挂载层注入的客户端 IP,供后端审计/风控
+	}
+
+	// 发出前打印完整转发请求快照(若调用方注入了 ForwardLogger)。
+	if logger != nil {
+		logger(ctx, ForwardRequestInfo{
+			Method:  method,
+			URL:     u,
+			Headers: req.Header.Clone(),
+			Body:    append([]byte(nil), bodyBytes...),
+		})
 	}
 
 	resp, err := httpClient.Do(req)

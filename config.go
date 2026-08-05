@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -31,6 +33,11 @@ type Config struct {
 	// nil 时用 DefaultResponseHandler(假设后端返回 {success,code,message,data} 统一响应)。
 	// 调用方可据此适配自有后端的响应结构。
 	ResponseHandler ResponseHandler
+	// ForwardLogger 可选:每次透传请求即将发出前回调,传入完整请求快照(method/URL/headers/body),
+	// 供调用方打印或埋点。nil 时静默(默认行为,向后兼容)。仅对生成工具(走 forward 透传)生效;
+	// 自定义工具(CustomTool)不经 forward,不触发本回调。
+	// 注意:快照的 Headers 含 Authorization(内含 Bearer token),打印到日志请按需脱敏。
+	ForwardLogger ForwardLogger
 }
 
 // TokenValidator 校验 Bearer token(API Key)是否有效,返回 nil 表示通过。
@@ -64,3 +71,15 @@ type CustomToolFilter func(ctx context.Context, user any, token string, all []Cu
 // 结果(errorResult),让 LLM 据文本自我纠正而非收到 protocol error。
 // 仅在 HTTP 层面出错(构造请求/发送失败、读响应体失败)时才返回 error;业务层成败一律走 ok。
 type ResponseHandler func(ctx context.Context, body []byte, statusCode int) (text string, ok bool)
+
+// ForwardRequestInfo 描述一次即将透传给后端的完整请求,供 ForwardLogger 记录/打印。
+type ForwardRequestInfo struct {
+	Method  string          // HTTP 方法
+	URL     string          // 完整 URL(含 query)
+	Headers http.Header     // 即将发出的请求头(含 Authorization、X-Real-IP、Content-Type 等)
+	Body    json.RawMessage // 序列化后的请求体;无请求体时为 nil
+}
+
+// ForwardLogger 由调用方实现:在每次透传请求即将发出前回调,据 ForwardRequestInfo 打印/记录。
+// nil 时库不打印任何转发信息(默认行为,向后兼容)。可直接用 DefaultForwardLogger 开箱打印。
+type ForwardLogger func(ctx context.Context, info ForwardRequestInfo)

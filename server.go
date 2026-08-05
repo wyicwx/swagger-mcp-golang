@@ -25,7 +25,7 @@ func newServerWithTools(config *Config, specs []ToolSpec, customTools []CustomTo
 		Version: config.Version,
 	}, nil)
 
-	registerGeneratedTools(s, config.BackendURL, specs, config.ResponseHandler)
+	registerGeneratedTools(s, config.BackendURL, specs, config.ResponseHandler, config.ForwardLogger)
 	registerCustomTools(s, customTools)
 
 	return s

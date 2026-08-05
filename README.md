@@ -58,6 +58,8 @@ MCP 客户端 (Claude 等)
 - **透明网关** —— tool handler 统一透传,鉴权/RBAC 全在后端,MCP 层零业务耦合。
 - **按 token 裁剪可见性** —— 每个 session 据当前 token 构建「只注册可见子集」的独立 server(裁剪 `tools/list`,真权限仍由后端 casbin 把关)。
 - **自定义工具** —— 除 swagger 生成的工具外,可注册行为完全自定的 tool(本地计算、调外部服务等),不经后端透传,handler 直接由调用方掌控。
+- **嵌套参数递归展开** —— body 的 object/array 嵌套结构递归生成 JSON Schema,深度上限兜底防自引用无限递归;`--raw-json-body` 可把 body 降级为 JSON 字符串入参,绕过后端严格校验。
+- **转发请求可观测** —— `ForwardLogger` 钩子在每次透传前打印完整请求快照(method/URL/headers/body),默认实现自动把 `Authorization` 脱敏。
 - **客户端 IP 透传** —— gin 解析的真实客户端 IP 经 `X-Real-IP` 透传到后端,供审计/风控。
 - **一刀切鉴权** —— 所有 HTTP 方法(含 initialize 握手、SSE、会话终止)都强制 Bearer token。
 
@@ -71,7 +73,7 @@ MCP 客户端 (Claude 等)
 │   └── cli.go
 ├── http/               # gin 挂载入口
 │   └── mount.go
-├── config.go           # Config / TokenValidator / ToolFilter / CustomTool / CustomToolFilter
+├── config.go           # Config / TokenValidator / ToolFilter / CustomTool / CustomToolFilter / ResponseHandler / ForwardLogger
 ├── tools_register.go   # ToolSpec/ParamSpec 类型 + 注册与透传逻辑
 ├── forward.go          # 回环透传到后端 /api/v1/*
 ├── auth.go             # requireToken 一刀切鉴权 middleware
@@ -127,8 +129,9 @@ func main() {
         Version:    "1.0.0",
         BackendURL: "http://127.0.0.1:8080", // 回环后端基地址
         ToolsSpec:  mcp.GeneratedTools,      // 由 gen-mcp-tools 生成
-        TokenValidator: func(ctx context.Context, token string) error {
-            return myauth.VerifyAPIKey(token) // 校验 API Key,复用现有逻辑
+        TokenValidator: func(ctx context.Context, token string) (any, error) {
+            user, err := myauth.VerifyAPIKey(token) // 校验 API Key,复用现有逻辑
+            return user, err // 返回的 user 注入 ctx,供 ToolFilter/CustomToolFilter 用作权限维度
         },
     }
 
@@ -143,8 +146,8 @@ func main() {
 `ToolFilter` 让你按当前 token 决定该 session 能看到哪些工具。仅影响 `tools/list` 的可见性,**真正的调用鉴权仍由后端 casbin 承担**。
 
 ```go
-config.ToolFilter = func(ctx context.Context, token string, all []mcp.ToolSpec) []mcp.ToolSpec {
-    allowed := allowedToolNames(token) // 据业务权限返回允许的工具名集合
+config.ToolFilter = func(ctx context.Context, user any, token string, all []mcp.ToolSpec) []mcp.ToolSpec {
+    allowed := allowedToolNames(user) // 据业务权限(可用 user 或 token)返回允许的工具名集合
     var visible []mcp.ToolSpec
     for _, t := range all {
         if allowed.Has(t.Name) {
@@ -207,8 +210,8 @@ config.CustomTools = []mcp.CustomTool{
 自定义工具与生成工具(`ToolsSpec`)独立注册,二者可并存。若需按 token 裁剪自定义工具的可见性,用与 `ToolFilter` 同构的 `CustomToolFilter`:
 
 ```go
-config.CustomToolFilter = func(ctx context.Context, token string, all []mcp.CustomTool) []mcp.CustomTool {
-    allowed := allowedCustomToolNames(token)
+config.CustomToolFilter = func(ctx context.Context, user any, token string, all []mcp.CustomTool) []mcp.CustomTool {
+    allowed := allowedCustomToolNames(user)
     var visible []mcp.CustomTool
     for _, ct := range all {
         if allowed.Has(ct.Tool.Name) {
@@ -231,6 +234,7 @@ config.CustomToolFilter = func(ctx context.Context, token string, all []mcp.Cust
 | `--prefix` | `/web` | 待替换的 API 前缀 |
 | `--replace-prefix` | `/api/v1` | 替换后的 API 前缀(透传目标) |
 | `--output` | `internal/http/mcp/generated.go` | 产物输出路径 |
+| `--raw-json-body` | `false` | 将 body 参数降级为 JSON 字符串入参(对 LLM 隐藏结构,运行期 handler 自动还原)。详见下文「body 参数与嵌套结构」 |
 
 ## 配置参考
 
@@ -240,12 +244,13 @@ config.CustomToolFilter = func(ctx context.Context, token string, all []mcp.Cust
 | --- | --- |
 | `Name` / `Version` | MCP server 的实现名与版本(握手返回) |
 | `BackendURL` | 回环后端基地址(如 `http://127.0.0.1:8080`),透传会拼上 `/api/v1/*` path |
-| `TokenValidator` | 校验客户端 Bearer token 的函数;返回 nil 表示通过。MCP 层**唯一**的鉴权动作 |
+| `TokenValidator` | 校验客户端 Bearer token 的函数;返回 `(user, error)`,`error==nil` 表示通过。返回的 `user` 注入 ctx,供 `ToolFilter`/`CustomToolFilter` 用作权限维度。MCP 层**唯一**的鉴权动作 |
 | `ToolsSpec` | 对外暴露的 tool 声明表(通常即 `GeneratedTools`) |
 | `ToolFilter` | 可选,按 token 过滤可见工具。`nil` 时全量暴露 |
 | `CustomTools` | 可选,行为自定的 tool 集合(不经后端透传)。与 `ToolsSpec` 独立注册,可并存 |
 | `CustomToolFilter` | 可选,按 token 过滤自定义工具的可见性。`nil` 时全量暴露,与 `ToolFilter` 互不影响 |
 | `ResponseHandler` | 可选,把后端响应转成回传 LLM 的文本并判定成败。`nil` 时用 `DefaultResponseHandler` |
+| `ForwardLogger` | 可选,每次透传请求发出前回调 `ForwardRequestInfo`(method/URL/headers/body)以打印/埋点。`nil` 时静默。仅对生成工具生效(自定义工具不经 forward)。可用 `DefaultForwardLogger`(自动脱敏 token) |
 
 `ToolSpec` 字段:
 
@@ -255,6 +260,15 @@ config.CustomToolFilter = func(ctx context.Context, token string, all []mcp.Cust
 | `Method` / `Path` | HTTP 方法与已映射路径(`/api/v1/*`,path 参数以 `{name}` 占位) |
 | `Desc` | 描述(合并 swagger summary + description) |
 | `Params` | 参数表,`In` 为 `path` / `query` / `body` |
+
+`ParamSpec` 字段(描述嵌套结构与降级标记):
+
+| 字段 | 说明 |
+| --- | --- |
+| `Name` / `In` / `Type` / `Desc` / `Required` | 参数名、位置(`path`/`query`/`body`)、JSON Schema 类型、描述、是否必填 |
+| `Properties` | 描述 object 的字段(`[]ParamSpec`,对齐 JSON Schema properties),仅 `Type=object` 时非空 |
+| `Items` | 描述 array 单个元素结构(`*ParamSpec`,对齐 JSON Schema items),仅 `Type=array` 时非空 |
+| `JSONString` | 标记该 body 参数为「JSON 字符串入参」:对 LLM 暴露 `type:string`,handler 自动 `json.Unmarshal` 还原结构。由 `--raw-json-body` 产生,详见下文 |
 
 `CustomTool` 字段:
 
@@ -281,11 +295,51 @@ config.CustomToolFilter = func(ctx context.Context, token string, all []mcp.Cust
 - 重名会在生成时报错,保证全局唯一。
 - 连字符 `-` 转下划线,不归一化单复数(保唯一、保可读)。
 
+## body 参数与嵌套结构
+
+生成器据 swagger 把请求体展开为结构化的 JSON Schema,运行期 handler 再把 LLM 传入的参数重新聚合成请求体透传给后端。
+
+**嵌套结构递归展开** —— object 的字段递归展开进 `properties`,array 的元素结构放进 `items`(而非 `properties`——这是 JSON Schema 规范要求,array 元素结构必须走 items)。展开深度受 `maxBodySchemaDepth`(=3)上限兜底,越界降级为不透明 `object` 并在描述里标注「嵌套过深,已省略」;自引用结构(如 `ProductAttribute` 含 `array<ProductAttribute>`)在深层位置保留 `$ref` 由环检测截断,防无限递归。
+
+**`--raw-json-body` 降级** —— 后端校验极严、结构化 schema 反而限制 LLM 发挥时,开启该 flag 把 body 参数降级为「JSON 字符串入参」:对 LLM 只暴露 `type:string`(配 `JSONString` 标记),让 LLM 直接传一段 JSON 文本,运行期 handler 经 `decodeBodyParam` 递归 `json.Unmarshal` 还原成真实结构后透传。
+
+- 降级判定按**字段结构复杂度**选择性触发(仅对非基础类型的 body 字段降级,保留简单字段的结构化入参),命中即降级为单个 `type:string + JSONString` 参数,不再递归展开。
+- 降级点可能出现在任意嵌套深度,`decodeBodyParam` 会沿 `properties`/`items` 一路下钻,把树里埋着的 JSONString 字符串值逐个还原;还原失败(非合法 JSON)时宽松回退为原值,交由后端校验,不在本层硬报错。
+- 整段 schema 无 properties 时,降级产物是单个名为 `body` 的整体参数,其还原值直接作为整个请求体(不再以参数名为 key 包一层,避免后端收到 `{"body":{...}}`)。
+
+**跳过 formData 接口** —— 当前运行期只支持 JSON 透传,含 `multipart/formData` 参数(文件上传等)的接口会在生成时整条跳过,避免生成缺少文件入参的空壳 tool。
+
+**自由结构 object** —— `map[string]any` 这类无显式字段定义的自由 object,会渲染带 `additionalProperties: true` 的 schema,让 LLM 知道可传任意键(否则严格校验的客户端会把 `{"type":"object"}` 误读为只接受空对象)。
+
+## 转发日志与可观测
+
+`ForwardLogger` 钩子在每次透传请求**发出前**回调,传入完整请求快照,供打印或埋点:
+
+```go
+import "log"
+
+config.ForwardLogger = func(ctx context.Context, info mcp.ForwardRequestInfo) {
+    log.Printf("[forward] %s %s", info.Method, info.URL)
+}
+```
+
+`ForwardRequestInfo` 含 `Method`、`URL`(含 query)、`Headers`(含 `Authorization`/`Content-Type`/`X-Real-IP`)、`Body`(序列化后的请求体)。`nil` 时静默(默认,向后兼容)。仅对生成工具(走 `forward` 透传)生效——自定义工具不经 forward,不触发。
+
+也可直接用开箱实现 `mcp.DefaultForwardLogger`,用标准 `log` 包单行打印完整请求,**并自动把 `Authorization` 脱敏为 `Bearer ***`** 防止明文 token 落日志:
+
+```go
+config.ForwardLogger = mcp.DefaultForwardLogger
+// 样例输出:
+// [mcp-forward] POST http://127.0.0.1:8080/api/v1/products?k=v Authorization=*** Content-Type=application/json X-Real-IP=203.0.113.7 body={"name":"Gadget"}
+```
+
 ## 设计决策
 
 - **MCP 层不做业务鉴权** —— token 原样透传,后端 `APIKeyAuth` + casbin 是唯一权限事实来源。`ToolFilter` 只优化可见性(避免给 LLM 灌一堆无权调用的工具),不等于授权。
 - **生成器与运行时解耦** —— `gen` 子包不 import 运行时依赖,避免把 MCP SDK 拉进 build-time 工具链。产物是纯 Go 字面量,经 `gofmt` 格式化。
 - **每个 session 独立 server** —— `HTTPHandler` 的 `getServer` 回调据 token 裁剪可见子集后构建独立 server,隔离不同客户端的工具视图。
+- **权限维度可扩展** —— `TokenValidator` 返回的 `user` 注入 ctx,`ToolFilter`/`CustomToolFilter` 据此裁剪可见性(不止 token)。调用鉴权仍归后端 casbin,本层只优化可见性。
+- **嵌套按 JSON Schema 规范** —— array 元素结构走 `items`、object 字段走 `properties`,深度上限 + 环检测双保险;`--raw-json-body` 在结构化 schema 与后端严格校验间提供降级逃生通道。
 - **稳定产物** —— paths、methods、properties 全部排序后渲染,二次生成字节级一致,便于 code review 与 diff。
 
 ## 测试

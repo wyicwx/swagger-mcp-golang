@@ -47,6 +47,10 @@ MCP 客户端 (Claude 等)
    │  Authorization: Bearer <apikey>     (原样透传)
    │  X-Real-IP: <client ip>
    ▼
+   forward 两种执行路径(Config.BackendHandler 决定):
+     · nil   ──▶ httpClient.Do 网络回环(默认)
+     · 非 nil ──▶ ResponseRecorder + ServeHTTP 进程内直连(省 TCP loopback)
+   ▼
 后端现有 API (/api/v1/*)  ──  APIKeyAuth + Casbin RBAC
 ```
 
@@ -56,6 +60,7 @@ MCP 客户端 (Claude 等)
 
 - **声明式生成** —— swagger 是唯一事实来源,产物稳定可复现(排序后渲染,两次生成字节级一致)。
 - **透明网关** —— tool handler 统一透传,鉴权/RBAC 全在后端,MCP 层零业务耦合。
+- **进程内转发可选** —— `BackendHandler` 非 nil 时,透传用 `ResponseRecorder` + `ServeHTTP` 直接调同进程 handler(通常是挂载 MCP 的同一个 gin engine),省掉 TCP loopback 往返;`nil` 时走默认 HTTP 网络回环(向后兼容)。鉴权约束不变。
 - **按 token 裁剪可见性** —— 每个 session 据当前 token 构建「只注册可见子集」的独立 server(裁剪 `tools/list`,真权限仍由后端 casbin 把关)。
 - **自定义工具** —— 除 swagger 生成的工具外,可注册行为完全自定的 tool(本地计算、调外部服务等),不经后端透传,handler 直接由调用方掌控。
 - **嵌套参数递归展开** —— body 的 object/array 嵌套结构递归生成 JSON Schema,深度上限兜底防自引用无限递归;`--raw-json-body` 可把 body 降级为 JSON 字符串入参,绕过后端严格校验。
@@ -140,6 +145,26 @@ func main() {
     r.Run(":8080")
 }
 ```
+
+### (可选)进程内转发,省掉网络回环
+
+上面的配置走 HTTP 网络回环(进程内也要绕一次 TCP loopback)。若后端就是**同一个 gin 进程**,可把 `r` 直接作为 `BackendHandler` 传入,透传会用 `httptest.ResponseRecorder` + `ServeHTTP` 在进程内直接完成,不再发网络请求:
+
+```go
+config := &mcp.Config{
+    // ...
+    BackendURL:     "http://127.0.0.1:8080", // 进程内路径下仅用于拼 req.URL.Host,不实际连接
+    BackendHandler: r,                        // 同一个 gin engine,进程内直连
+}
+
+r := gin.Default()
+mcphttp.Mount(r, config)
+r.Run(":8080")
+```
+
+`BackendHandler` 为 `nil` 时走默认网络回环(向后兼容)。两条路径共用同一个构造好的请求(含 `Authorization`/`Content-Type`/`X-Real-IP` 头),鉴权约束不变——进程内路径同样只带 Bearer token,业务鉴权仍由该 handler 内部的 `APIKeyAuth` + casbin 承担。
+
+> 注意:`BackendHandler` 通常是挂载 `/mcp` 的同一个 `r`,但**不要**把它设成会递归回 `/mcp` 的 handler——它应当只处理后端的 `/api/v1/*` 路由。`gin.Engine` 本身满足 `http.Handler` 接口,直接传入即可。
 
 ### 3.(可选)按权限裁剪可见工具
 
@@ -243,7 +268,8 @@ config.CustomToolFilter = func(ctx context.Context, user any, token string, all 
 | 字段 | 说明 |
 | --- | --- |
 | `Name` / `Version` | MCP server 的实现名与版本(握手返回) |
-| `BackendURL` | 回环后端基地址(如 `http://127.0.0.1:8080`),透传会拼上 `/api/v1/*` path |
+| `BackendURL` | 回环后端基地址(如 `http://127.0.0.1:8080`),透传会拼上 `/api/v1/*` path。进程内转发模式下仅用于拼 `req.URL.Host`,不实际连接 |
+| `BackendHandler` | 可选,进程内后端 handler(通常是同进程的 gin engine)。非 `nil` 时透传用 `ResponseRecorder` + `ServeHTTP` 直接调它,省掉 TCP loopback;`nil` 时走默认 HTTP 网络回环(向后兼容)。鉴权约束不变 |
 | `TokenValidator` | 校验客户端 Bearer token 的函数;返回 `(user, error)`,`error==nil` 表示通过。返回的 `user` 注入 ctx,供 `ToolFilter`/`CustomToolFilter` 用作权限维度。MCP 层**唯一**的鉴权动作 |
 | `ToolsSpec` | 对外暴露的 tool 声明表(通常即 `GeneratedTools`) |
 | `ToolFilter` | 可选,按 token 过滤可见工具。`nil` 时全量暴露 |

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"time"
 
@@ -76,21 +77,25 @@ func redactedHeaders(h http.Header) string {
 // callBackend 从 context 取出鉴权 middleware 注入的 token,委托 forward 执行透传。
 // handle 决定如何把后端响应转成回传 LLM 的文本;nil 时用 DefaultResponseHandler。
 // logger 在请求即将发出前回调以打印完整转发信息;nil 时不打印。
-func callBackend(ctx context.Context, handle ResponseHandler, logger ForwardLogger, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
+// backendHandler 非 nil 时走进程内 ServeHTTP(绕过网络);nil 时走 httpClient.Do 网络回环。
+func callBackend(ctx context.Context, handle ResponseHandler, logger ForwardLogger, backendHandler http.Handler, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
 	token := tokenFromContext(ctx)
 	if token == "" {
 		return nil, errors.New("missing API key in context (auth middleware did not run?)")
 	}
-	return forward(ctx, token, handle, logger, baseURL, method, path, rawQuery, body)
+	return forward(ctx, token, handle, logger, backendHandler, baseURL, method, path, rawQuery, body)
 }
 
 // forward 以 token 作为 Bearer 凭据,回环调用 baseURL+path 的后端接口。
 //
 // 抽离自 callBackend 以便独立测试(仅需 context.Context + token,不依赖 MCP 框架 API)。
+// backendHandler 非 nil 时绕过网络,用 httptest.ResponseRecorder 直接调其 ServeHTTP(进程内透传);
+// nil 时走 httpClient.Do 的网络回环。两条路径共用同一个构造好的 *http.Request(含 Authorization、
+// Content-Type、X-Real-IP 头),logger 回调在分流前触发,故对两条路径一致生效。
 // 响应体读完后交给 handle 判定成败并取回文本:ok=true 构造正常结果,ok=false 构造 isError 结果。
-// 仅在 HTTP 层面出错(构造/发送请求、读响应体)时返回 Go error。
-// logger 在请求发出前回调,传入完整请求快照(method/URL/headers/body);nil 时不打印。
-func forward(ctx context.Context, token string, handle ResponseHandler, logger ForwardLogger, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
+// 仅在网络路径的 HTTP 层面出错(构造/发送请求、读响应体)时返回 Go error;进程内路径的 ServeHTTP
+// 是同步调用,不返回网络错误,其后端业务失败一律经 handle → ok=false → errorResult 回传。
+func forward(ctx context.Context, token string, handle ResponseHandler, logger ForwardLogger, backendHandler http.Handler, baseURL, method, path, rawQuery string, body any) (*mcpsdk.CallToolResult, error) {
 	var bodyReader io.Reader
 	var bodyBytes []byte
 	if body != nil {
@@ -129,9 +134,20 @@ func forward(ctx context.Context, token string, handle ResponseHandler, logger F
 		})
 	}
 
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return errorResult("调用后端失败: " + err.Error()), nil
+	// 分流:backendHandler 非 nil 时进程内透传(用 ResponseRecorder 调 ServeHTTP,绕过网络),
+	// 否则走 httpClient.Do 的网络回环。两条路径共用上面构造好的 req,返回的 *http.Response 的
+	// Body/StatusCode 结构一致,后续读取逻辑无需区分。
+	var resp *http.Response
+	if backendHandler != nil {
+		rec := httptest.NewRecorder()
+		backendHandler.ServeHTTP(rec, req)
+		resp = rec.Result()
+	} else {
+		var err error
+		resp, err = httpClient.Do(req)
+		if err != nil {
+			return errorResult("调用后端失败: " + err.Error()), nil
+		}
 	}
 	defer func() { _ = resp.Body.Close() }() //nolint:errcheck // 透传响应体关闭错误不影响主流程
 

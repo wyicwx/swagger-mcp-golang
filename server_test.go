@@ -24,7 +24,7 @@ func fixtureTools() []ToolSpec {
 func TestRegisterGeneratedTools(t *testing.T) {
 	ctx := context.Background()
 	s := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "test", Version: "1.0"}, nil)
-	registerGeneratedTools(s, "http://example.test", fixtureTools(), nil, nil)
+	registerGeneratedTools(s, "http://example.test", fixtureTools(), nil, nil, nil)
 
 	cTransport, sTransport := mcpsdk.NewInMemoryTransports()
 	ss, err := s.Connect(ctx, sTransport, nil)
@@ -269,7 +269,7 @@ func TestRegisterGeneratedTools_NestedSchema(t *testing.T) {
 	}}
 
 	s := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "test", Version: "1.0"}, nil)
-	registerGeneratedTools(s, "http://example.test", nested, nil, nil)
+	registerGeneratedTools(s, "http://example.test", nested, nil, nil, nil)
 
 	cTransport, sTransport := mcpsdk.NewInMemoryTransports()
 	ss, err := s.Connect(ctx, sTransport, nil)

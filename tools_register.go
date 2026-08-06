@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -74,13 +75,14 @@ func visibleCustomTools(ctx context.Context, f CustomToolFilter, user any, token
 // handler 统一透传到 /api/v1/*,鉴权由后端 APIKeyAuth + casbin 承担。
 // handle 决定后端响应如何转成回传 LLM 的文本(nil 时用 DefaultResponseHandler)。
 // logger 在每次透传请求发出前回调以打印完整转发信息(nil 时不打印)。
-func registerGeneratedTools(s *mcpsdk.Server, baseURL string, generatedTools []ToolSpec, handle ResponseHandler, logger ForwardLogger) {
+// backendHandler 非 nil 时各 tool handler 走进程内透传(nil 时走网络回环)。
+func registerGeneratedTools(s *mcpsdk.Server, baseURL string, generatedTools []ToolSpec, handle ResponseHandler, logger ForwardLogger, backendHandler http.Handler) {
 	for _, ts := range generatedTools {
 		s.AddTool(&mcpsdk.Tool{
 			Name:        ts.Name,
 			Description: ts.Desc,
 			InputSchema: ts.inputSchema(),
-		}, ts.handler(baseURL, handle, logger))
+		}, ts.handler(baseURL, handle, logger, backendHandler))
 	}
 }
 
@@ -172,7 +174,7 @@ func jsonStringDesc(desc string) string {
 //   - 请求体的一个字段(逐字段展开):聚进 body map,key 为字段名。
 //
 // 字段值经 decodeBodyParam 按参数树递归还原(覆盖任意嵌套深度的 JSONString 字段)。
-func (ts ToolSpec) handler(baseURL string, handle ResponseHandler, logger ForwardLogger) mcpsdk.ToolHandler {
+func (ts ToolSpec) handler(baseURL string, handle ResponseHandler, logger ForwardLogger, backendHandler http.Handler) mcpsdk.ToolHandler {
 	return func(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
 		var args map[string]any
 		if req.Params != nil && len(req.Params.Arguments) > 0 {
@@ -212,7 +214,7 @@ func (ts ToolSpec) handler(baseURL string, handle ResponseHandler, logger Forwar
 			bodyArg = body
 		}
 
-		return callBackend(ctx, handle, logger, baseURL, ts.Method, path, q.Encode(), bodyArg)
+		return callBackend(ctx, handle, logger, backendHandler, baseURL, ts.Method, path, q.Encode(), bodyArg)
 	}
 }
 

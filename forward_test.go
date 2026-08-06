@@ -37,7 +37,7 @@ func TestForward_ForwardsTokenAndPath(t *testing.T) {
 		})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "page=1&page_size=20", nil)
+	res, err := forward(context.Background(), "sk_live_test", nil, nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "page=1&page_size=20", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestForward_BackendError(t *testing.T) {
 		})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	res, err := forward(context.Background(), "sk_live_test", nil, nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestForward_PostBody(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"id": 9}})
 	})
 
-	res, err := forward(context.Background(), "sk_live_test", nil, nil, srv.URL, http.MethodPost, "/api/v1/products", "",
+	res, err := forward(context.Background(), "sk_live_test", nil, nil, nil, srv.URL, http.MethodPost, "/api/v1/products", "",
 		map[string]any{"name": "Gadget", "price": 12.5})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -110,7 +110,7 @@ func TestForward_ForwardsClientIP(t *testing.T) {
 	})
 
 	ctx := WithClientIP(context.Background(), "203.0.113.9")
-	res, err := forward(ctx, "sk_live_test", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	res, err := forward(ctx, "sk_live_test", nil, nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestForward_NoClientIPHeaderWhenAbsent(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
 	})
 
-	if _, err := forward(context.Background(), "sk_live_test", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
+	if _, err := forward(context.Background(), "sk_live_test", nil, nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if gotIP != "" {
@@ -157,7 +157,7 @@ func TestForward_CustomResponseHandler(t *testing.T) {
 		return "custom-text", true // 故意把失败判成成功
 	}
 
-	res, err := forward(context.Background(), "sk_live_test", handle, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
+	res, err := forward(context.Background(), "sk_live_test", handle, nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestForward_LoggerCallback(t *testing.T) {
 	})
 
 	ctx := WithClientIP(context.Background(), "203.0.113.7")
-	_, err := forward(ctx, "sk_secret", nil, logger, srv.URL, http.MethodPost, "/api/v1/products", "k=v",
+	_, err := forward(ctx, "sk_secret", nil, logger, nil, srv.URL, http.MethodPost, "/api/v1/products", "k=v",
 		map[string]any{"name": "Gadget"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -227,7 +227,7 @@ func TestForward_LoggerCallback(t *testing.T) {
 	}
 
 	// nil logger 静默:不报错、不回调。
-	if _, err := forward(ctx, "sk_secret", nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
+	if _, err := forward(ctx, "sk_secret", nil, nil, nil, srv.URL, http.MethodGet, "/api/v1/products", "", nil); err != nil {
 		t.Fatalf("nil logger 不应报错: %v", err)
 	}
 }
@@ -243,7 +243,7 @@ func TestForward_DefaultLoggerRedactsToken(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
 	})
 
-	_, err := forward(context.Background(), "sk_super_secret", nil, DefaultForwardLogger, srv.URL,
+	_, err := forward(context.Background(), "sk_super_secret", nil, DefaultForwardLogger, nil, srv.URL,
 		http.MethodGet, "/api/v1/products", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -275,7 +275,7 @@ func TestHandler_WholeBodyParam(t *testing.T) {
 		Path:   "/api/v1/raw",
 		Params: []ParamSpec{{Name: "body", In: "body", Type: "string", JSONString: true, Required: true}},
 	}
-	h := ts.handler(srv.URL, nil, nil)
+	h := ts.handler(srv.URL, nil, nil, nil)
 
 	res, err := h(context.WithValue(context.Background(), tokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
 		Params: &mcpsdk.CallToolParamsRaw{
@@ -321,7 +321,7 @@ func TestHandler_NestedJSONStringFields(t *testing.T) {
 			}},
 		},
 	}
-	h := ts.handler(srv.URL, nil, nil)
+	h := ts.handler(srv.URL, nil, nil, nil)
 
 	res, err := h(context.WithValue(context.Background(), tokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
 		Params: &mcpsdk.CallToolParamsRaw{
@@ -354,5 +354,61 @@ func TestHandler_NestedJSONStringFields(t *testing.T) {
 	r1, _ := rows[1].(map[string]any)
 	if r1["inner"] != "bad" {
 		t.Errorf("rows[1].inner 非合法 JSON 应原样透传,got: %v", r1["inner"])
+	}
+}
+
+// TestForward_BackendHandler 验证进程内透传路径:把 http.HandlerFunc 直接作为 backendHandler
+// 传入,forward 用 ResponseRecorder + ServeHTTP 完成调用,绕过网络。断言其行为与网络路径等价——
+// token→Authorization、path 匹配、成功回传 data 均成立。baseURL 仅用于拼 req.URL.Host,不实际发网络。
+func TestForward_BackendHandler(t *testing.T) {
+	var gotAuth, gotPath string
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"code":    "",
+			"message": "OK",
+			"data":    []map[string]any{{"id": 1, "name": "Widget"}},
+		})
+	})
+
+	// baseURL 占位:进程内路径下不实际连接,只为构造合法 *http.Request。
+	res, err := forward(context.Background(), "sk_live_test", nil, nil, backend,
+		"http://127.0.0.1:8080", http.MethodGet, "/api/v1/products", "page=1&page_size=20", nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected success result, got error: %s", textOf(res))
+	}
+	if gotAuth != "Bearer sk_live_test" {
+		t.Errorf("Authorization header = %q, want %q", gotAuth, "Bearer sk_live_test")
+	}
+	if gotPath != "/api/v1/products" {
+		t.Errorf("path = %q, want %q", gotPath, "/api/v1/products")
+	}
+}
+
+// TestForward_BackendHandlerClientIP 验证进程内透传路径同样透传 context 中的客户端 IP(X-Real-IP),
+// 与网络路径行为一致。
+func TestForward_BackendHandlerClientIP(t *testing.T) {
+	var gotIP string
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotIP = r.Header.Get("X-Real-IP")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"ok": true}})
+	})
+
+	ctx := WithClientIP(context.Background(), "203.0.113.9")
+	res, err := forward(ctx, "sk_live_test", nil, nil, backend,
+		"http://127.0.0.1:8080", http.MethodGet, "/api/v1/products", "", nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected success, got error: %s", textOf(res))
+	}
+	if gotIP != "203.0.113.9" {
+		t.Errorf("X-Real-IP = %q, want %q", gotIP, "203.0.113.9")
 	}
 }

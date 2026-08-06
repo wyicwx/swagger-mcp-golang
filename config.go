@@ -14,6 +14,12 @@ type Config struct {
 	Version string
 	// BackendURL 是回环后端的基地址(如 http://127.0.0.1:8080),tool 透传会拼上 /api/v1/* path。
 	BackendURL string
+	// BackendHandler 可选:进程内后端 handler(通常是消费方挂载 MCP 的同一个 gin engine)。
+	// 非 nil 时 forward 绕过网络,直接用 httptest.ResponseRecorder 调其 ServeHTTP 完成透传,
+	// 省掉同进程的 TCP loopback 往返。nil 时走默认 HTTP client(网络回环,向后兼容)。
+	// 鉴权约束不变:进程内路径同样只带 Authorization Bearer token,业务鉴权仍由该 handler
+	// 内部的 APIKeyAuth + casbin 承担,MCP 层不做业务鉴权。
+	BackendHandler http.Handler
 	// TokenValidator 校验 MCP 客户端传入的 Bearer token(API Key)。校验通过后,
 	// token 由鉴权 middleware 注入 context,供 tool handler 原样透传给后端。
 	// MCP 层不做业务鉴权,RBAC 仍由后端 /api/v1/* 的 APIKeyAuth + casbin 承担。

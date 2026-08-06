@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/gin-gonic/gin"
 )
 
 // withBackend 启动一个返回给定 utils.response JSON 的 httptest 后端,
@@ -410,5 +411,37 @@ func TestForward_BackendHandlerClientIP(t *testing.T) {
 	}
 	if gotIP != "203.0.113.9" {
 		t.Errorf("X-Real-IP = %q, want %q", gotIP, "203.0.113.9")
+	}
+}
+
+// TestForward_BackendHandlerGinClientIP 验证进程内透传时,后端 gin engine 经 c.ClientIP()
+// 仍能取到真实客户端 IP。这是 TestForward_BackendHandlerClientIP 的强化版:后者只验证了
+// X-Real-IP 头被设上(裸 handler 直接读 header),而本测试走真实 forward 进程内路径,后端用
+// gin 的 ClientIP() 取值——它会先 net.SplitHostPort 解析 RemoteAddr。
+//
+// forward 用 http.NewRequestWithContext 构造的请求 RemoteAddr 为空,gin 遇到空 RemoteAddr
+// 会在 ClientIP() 里直接返回空串、根本不读 X-Real-IP。forward.go 在进程内分支把
+// req.RemoteAddr 填为 "127.0.0.1:0"(gin 默认 trustedProxies 内的可信回环),使后端
+// ClientIP() 能信任并读取 X-Real-IP。删掉那行赋值本测试即失败,回归保护此修复。
+func TestForward_BackendHandlerGinClientIP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+
+	var gotClientIP string
+	r.GET("/api/v1/who", func(c *gin.Context) {
+		gotClientIP = c.ClientIP() // 后端用 gin 的 ClientIP() 取真实客户端 IP
+		_ = json.NewEncoder(c.Writer).Encode(map[string]any{"success": true, "data": nil})
+	})
+
+	ctx := WithClientIP(context.Background(), "203.0.113.9")
+	_, err := forward(ctx, "sk_live_test", nil, nil, r,
+		"http://127.0.0.1:8080", http.MethodGet, "/api/v1/who", "", nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotClientIP != "203.0.113.9" {
+		t.Fatalf("进程内转发后后端 gin ClientIP() = %q, want %q "+
+			"(forward 进程内分支需填 RemoteAddr 占位,否则 gin 解析空 RemoteAddr 失败、不读 X-Real-IP)",
+			gotClientIP, "203.0.113.9")
 	}
 }

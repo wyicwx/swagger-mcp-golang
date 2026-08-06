@@ -164,6 +164,8 @@ r.Run(":8080")
 
 `BackendHandler` 为 `nil` 时走默认网络回环(向后兼容)。两条路径共用同一个构造好的请求(含 `Authorization`/`Content-Type`/`X-Real-IP` 头),鉴权约束不变——进程内路径同样只带 Bearer token,业务鉴权仍由该 handler 内部的 `APIKeyAuth` + casbin 承担。
 
+**客户端 IP 照常可用** —— 进程内调用不经网络监听,转发请求的 `RemoteAddr` 本为空,会导致 gin 的 `ClientIP()` 解析失败而取不到 IP。库已在进程内路径把 `RemoteAddr` 填为回环占位 `127.0.0.1:0`(gin 默认 `trustedProxies` 内的可信来源),使后端 `c.ClientIP()` 能正常信任并读取透传的 `X-Real-IP`,无需消费方额外处理。若你改过 gin 的 `SetTrustedProxies`(例如不再信任 `127.0.0.1`),需自行确保该回环地址仍在可信范围内,否则 `ClientIP()` 会退化为返回占位地址。
+
 > 注意:`BackendHandler` 通常是挂载 `/mcp` 的同一个 `r`,但**不要**把它设成会递归回 `/mcp` 的 handler——它应当只处理后端的 `/api/v1/*` 路由。`gin.Engine` 本身满足 `http.Handler` 接口,直接传入即可。
 
 ### 3.(可选)按权限裁剪可见工具

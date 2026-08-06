@@ -139,6 +139,13 @@ func forward(ctx context.Context, token string, handle ResponseHandler, logger F
 	// Body/StatusCode 结构一致,后续读取逻辑无需区分。
 	var resp *http.Response
 	if backendHandler != nil {
+		// 进程内调用不经网络监听,req.RemoteAddr 为空。而 gin 的 ClientIP() 会先用
+		// net.SplitHostPort 解析 RemoteAddr,解析失败就直接返回空串,根本走不到读
+		// X-Real-IP / X-Forwarded-For 的分支——导致后端取不到上面透传的真实客户端 IP。
+		// 这里填一个回环占位地址:既满足 SplitHostPort 的 host:port 格式,又是 gin 默认
+		// trustedProxies(0.0.0.0/0)内的可信来源,从而让后端 ClientIP() 信任并读取 X-Real-IP。
+		// 网络路径下 RemoteAddr 由 server 端真实填入,不受此影响。
+		req.RemoteAddr = "127.0.0.1:0"
 		rec := httptest.NewRecorder()
 		backendHandler.ServeHTTP(rec, req)
 		resp = rec.Result()

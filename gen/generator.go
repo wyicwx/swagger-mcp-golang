@@ -115,7 +115,7 @@ func buildToolDefs(doc *spec.Swagger, urlPrefix, replaceUrlPrefix string, rawJSO
 				log.Printf("[gen-mcp-tools] 跳过 multipart/formData 接口 path=%q method=%q: 当前生成器不支持 formData 文件上传参数", apiPath, op.method)
 				continue
 			}
-			td := buildToolDef(doc, apiPath, op.method, op.operation, rawJSONBody)
+			td := buildToolDef(doc, apiPath, op.method, op.operation, replaceUrlPrefix, rawJSONBody)
 			if seen[td.Name] {
 				return nil, errors.Newf("重复的 tool 名 %q(path=%s method=%s),命名规则需调整", td.Name, origPath, op.method)
 			}
@@ -155,9 +155,11 @@ func hasFormDataParam(op *spec.Operation) bool {
 
 // buildToolDef 由单个 operation 构建 toolDef,展开 path/query/body 参数。
 // root 为已 ExpandSpec 的 swagger 文档,供解析深层未内联的自引用 $ref(环检测截断处)。
-func buildToolDef(root *spec.Swagger, apiPath, method string, op *spec.Operation, rawJSONBody bool) toolDef {
+// replaceUrlPrefix 为 mapPath 映射后的目标前缀(由 CLI --replace-prefix 注入,默认 /api/v1),
+// 透传给 toolName 用于剥离前缀推导 tool 名。
+func buildToolDef(root *spec.Swagger, apiPath, method string, op *spec.Operation, replaceUrlPrefix string, rawJSONBody bool) toolDef {
 	td := toolDef{
-		Name:   toolName(apiPath, method),
+		Name:   toolName(apiPath, method, replaceUrlPrefix),
 		Method: method,
 		Path:   apiPath,
 		Desc:   opDesc(op),
@@ -468,8 +470,11 @@ var actionVerbs = map[string]string{
 
 // toolName 据(已映射的)apiPath + method 推导全局唯一的 tool 名:erp_<domain>_<...resource>_<action>。
 // 单资源 vs 集合的区分依据"原始路径末段是否为 {param}",避免 /users/{id}/keys(GET 列表)误判为 get。
-func toolName(apiPath, method string) string {
-	rel := strings.TrimPrefix(apiPath, "/api/v1/")
+// replaceUrlPrefix 为 mapPath 映射后的目标前缀(CLI --replace-prefix,默认 /api/v1),据此剥离前缀
+// 再按 / 切分资源段;不硬编码 /api/v1/,以适配消费方自定义的 replace-prefix。
+func toolName(apiPath, method, replaceUrlPrefix string) string {
+	// 剥离前缀:容忍末尾 / 的有无(mapPath 已规范掉,这里再补一刀,避免前缀恰好无尾斜杠时残留)。
+	rel := strings.TrimPrefix(strings.TrimPrefix(apiPath, replaceUrlPrefix+"/"), replaceUrlPrefix)
 	var segs []string
 	lastIsParam := false
 	for _, s := range strings.Split(rel, "/") {

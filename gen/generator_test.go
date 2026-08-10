@@ -93,14 +93,14 @@ func TestRun(t *testing.T) {
 	}
 	s := string(got)
 
-	// 命名规则(含嵌套集合 list vs 单资源 get 的区分)
+	// 命名规则(含嵌套集合 list vs 单资源 get 的区分;{param} 段保留为 by_<param> 占位)
 	for _, want := range []string{
 		"products_list",
 		"products_create",
-		"products_get",
-		"products_delete",
-		"products_import", // 动作词末段
-		"users_keys_list", // /users/{id}/keys GET → list(非 get)
+		"products_by_id_get",    // {id} → by_id,末段是 param → get
+		"products_by_id_delete",
+		"products_import",       // 动作词末段
+		"users_by_id_keys_list", // {id} → by_id,末段 keys → list(非 get)
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("命名缺失 %q", want)
@@ -291,25 +291,43 @@ func TestRun_SkipsFormDataOperation(t *testing.T) {
 	}
 }
 
+// TestRunDuplicateName 验证 {param} 占位消歧:同一段路径下,/a/{id}/b 与 /a/b 在丢弃 param
+// 段后会归一同名(此处即 recommendations/{id}/histories 与 recommendations/histories 都会
+// 撞成 recommendations_histories_list)。修复后 {id} 保留为 by_id 占位段,二者各自唯一。
+// 另保留一组 happy path(/items 与 /itemsx),确保不会因改动误报重名。
 func TestRunDuplicateName(t *testing.T) {
-	const dup = `{
+	const sw = `{
   "swagger": "2.0",
   "info": {"title": "t", "version": "1"},
   "paths": {
+    "/web/recommendations/histories": {"get": {"summary": "全局历史"}},
+    "/web/recommendations/{id}/histories": {"get": {"summary": "单条历史"}},
     "/web/items": {"get": {"summary": "x"}},
     "/web/itemsx": {"get": {"summary": "y"}}
   },
   "definitions": {}
 }`
-	// 上面不会重名;构造真正重名需破坏命名规则,此处仅验证 happy path 不误报。
 	dir := t.TempDir()
 	swaggerPath := filepath.Join(dir, "swagger.json")
 	outPath := filepath.Join(dir, "out.go")
-	if err := os.WriteFile(swaggerPath, []byte(dup), 0o644); err != nil {
+	if err := os.WriteFile(swaggerPath, []byte(sw), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := Run(swaggerPath, outPath, "/web", "/api/v1", false); err != nil {
-		t.Fatalf("不应失败: %v", err)
+		t.Fatalf("param 占位应已消歧,不应再因重名失败: %v", err)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	for _, want := range []string{
+		"recommendations_histories_list",       // /recommendations/histories
+		"recommendations_by_id_histories_list", // /recommendations/{id}/histories
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("命名缺失 %q,产物:\n%s", want, s)
+		}
 	}
 }
 

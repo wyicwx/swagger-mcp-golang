@@ -468,8 +468,10 @@ var actionVerbs = map[string]string{
 	"set_default": "set_default",
 }
 
-// toolName 据(已映射的)apiPath + method 推导全局唯一的 tool 名:erp_<domain>_<...resource>_<action>。
+// toolName 据(已映射的)apiPath + method 推导全局唯一的 tool 名:<domain>_<...resource>_<action>。
 // 单资源 vs 集合的区分依据"原始路径末段是否为 {param}",避免 /users/{id}/keys(GET 列表)误判为 get。
+// {param} 段保留为 by_<param> 占位段(如 {id} → by_id)而非丢弃,使 /a/{id}/b 与 /a/b 可区分,
+// 避免二者归一同名(如 recommendations/{id}/histories 与 recommendations/histories)。
 // replaceUrlPrefix 为 mapPath 映射后的目标前缀(CLI --replace-prefix,默认 /api/v1),据此剥离前缀
 // 再按 / 切分资源段;不硬编码 /api/v1/,以适配消费方自定义的 replace-prefix。
 func toolName(apiPath, method, replaceUrlPrefix string) string {
@@ -481,7 +483,16 @@ func toolName(apiPath, method, replaceUrlPrefix string) string {
 		if s == "" {
 			continue
 		}
-		if strings.HasPrefix(s, "{") {
+		// {param} 段保留为 by_<param> 占位段,而非直接丢弃:否则 /a/{id}/b 与 /a/b 在剥离
+		// param 后 segs 完全相同,会产生重名 tool(如 recommendations/{id}/histories 与
+		// recommendations/histories 都归一为 recommendations_histories_list)。by_id 既区分
+		// 路径,也保留「按某字段定位子资源」的 REST 语义。
+		if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+			paramName := strings.NewReplacer("{", "", "}", "", "-", "_").Replace(s)
+			if paramName == "" {
+				paramName = "id"
+			}
+			segs = append(segs, "by_"+paramName)
 			lastIsParam = true
 			continue
 		}

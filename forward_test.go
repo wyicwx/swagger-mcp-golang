@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/gin-gonic/gin"
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // withBackend 启动一个返回给定 utils.response JSON 的 httptest 后端,
@@ -278,7 +278,7 @@ func TestHandler_WholeBodyParam(t *testing.T) {
 	}
 	h := ts.handler(srv.URL, nil, nil, nil)
 
-	res, err := h(context.WithValue(context.Background(), tokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
+	res, err := h(context.WithValue(context.Background(), TokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
 		Params: &mcpsdk.CallToolParamsRaw{
 			Arguments: json.RawMessage(`{"body":"{\"name\":\"x\",\"qty\":2}"}`),
 		},
@@ -324,7 +324,7 @@ func TestHandler_NestedJSONStringFields(t *testing.T) {
 	}
 	h := ts.handler(srv.URL, nil, nil, nil)
 
-	res, err := h(context.WithValue(context.Background(), tokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
+	res, err := h(context.WithValue(context.Background(), TokenCtxKey{}, "sk_test"), &mcpsdk.CallToolRequest{
 		Params: &mcpsdk.CallToolParamsRaw{
 			Arguments: json.RawMessage(`{
 				"name": "o1",

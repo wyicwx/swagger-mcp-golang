@@ -42,7 +42,7 @@ func HTTPHandler(config *Config) http.Handler {
 		customs := config.CustomTools
 
 		if config.ToolFilter != nil || config.CustomToolFilter != nil {
-			ctx := r.Context()             // requireToken 已注入 token 与 user
+			ctx := r.Context() // requireToken 已注入 token 与 user
 			token := tokenFromContext(ctx)
 			user := userFromContext(ctx)
 			if config.ToolFilter != nil {

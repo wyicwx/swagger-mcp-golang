@@ -11,11 +11,11 @@ import (
 // TestRequireToken 验证一刀切鉴权:无 token / 错 token 返回 401,
 // 正确 token 放行并把原样 token 注入 context(供 handler 透传给后端)。
 func TestRequireToken(t *testing.T) {
-	validator := func(_ context.Context, token string) (any, error) {
+	validator := func(ctx context.Context, token string) (any, context.Context, error) {
 		if token != "good" {
-			return nil, errors.New("invalid token")
+			return nil, ctx, errors.New("invalid token")
 		}
-		return token, nil // 以 token 本身作为 user,便于断言注入
+		return token, ctx, nil // 以 token 本身作为 user,便于断言注入
 	}
 	var injected string
 	var user any

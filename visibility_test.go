@@ -68,7 +68,7 @@ func TestHTTPHandler_PerClientVisibility(t *testing.T) {
 		return out
 	})
 
-	alwaysOK := func(_ context.Context, _ string) (any, error) { return nil, nil }
+	alwaysOK := func(ctx context.Context, _ string) (any, context.Context, error) { return nil, ctx, nil }
 	cfg := &Config{
 		Name:           "test",
 		Version:        "1.0",

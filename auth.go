@@ -35,13 +35,13 @@ func requireToken(v TokenValidator, next http.Handler) http.Handler {
 			return
 		}
 
-		user, err := v(r.Context(), token)
+		user, ctx, err := v(r.Context(), token)
 		if err != nil {
 			unauthorized(w)
 			return
 		}
 
-		ctx := context.WithValue(r.Context(), TokenCtxKey{}, token)
+		ctx = context.WithValue(ctx, TokenCtxKey{}, token)
 		ctx = context.WithValue(ctx, UserCtxKey{}, user)
 
 		req := r.WithContext(ctx)

@@ -155,7 +155,7 @@ func TestHTTPHandler_CustomToolVisibility(t *testing.T) {
 		return out
 	})
 
-	alwaysOK := func(_ context.Context, _ string) (any, error) { return nil, nil }
+	alwaysOK := func(ctx context.Context, _ string) (any, context.Context, error) { return nil, ctx, nil }
 	cfg := &Config{
 		Name:             "test",
 		Version:          "1.0",
@@ -202,14 +202,14 @@ func TestHTTPHandler_CustomToolVisibility(t *testing.T) {
 
 // TestCustomToolsCoexist 验证生成工具与自定义工具在同一 session 并存、互不干扰。
 func TestCustomToolsCoexist(t *testing.T) {
-	alwaysOK := func(_ context.Context, _ string) (any, error) { return nil, nil }
+	alwaysOK := func(ctx context.Context, _ string) (any, context.Context, error) { return nil, ctx, nil }
 	cfg := &Config{
 		Name:           "test",
 		Version:        "1.0",
 		BackendURL:     "http://example.test",
 		TokenValidator: alwaysOK,
-		ToolsSpec:      fixtureTools(),        // 生成工具:products_list / products_get
-		CustomTools:    fixtureCustomTools(),  // 自定义工具:now / echo
+		ToolsSpec:      fixtureTools(),       // 生成工具:products_list / products_get
+		CustomTools:    fixtureCustomTools(), // 自定义工具:now / echo
 	}
 	srv := httptest.NewServer(HTTPHandler(cfg))
 	defer srv.Close()

@@ -48,7 +48,7 @@ type Config struct {
 
 // TokenValidator 校验 Bearer token(API Key)是否有效,返回 nil 表示通过。
 // 这是 MCP 层唯一的鉴权动作;具体业务权限交由后端处理。
-type TokenValidator func(ctx context.Context, token string) (any, error)
+type TokenValidator func(ctx context.Context, token string) (any, context.Context, error)
 
 // ToolFilter 由调用方实现:给定 token 与全量工具表,返回该 token 可见的子集。
 // 返回 nil  = 全部可见(向后兼容,默认行为)。

@@ -54,7 +54,10 @@ func HTTPHandler(config *Config) http.Handler {
 		}
 
 		return newServerWithTools(config, specs, customs)
-	}, nil)
+	}, &mcpsdk.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
 
 	return requireToken(config.TokenValidator, h)
 }

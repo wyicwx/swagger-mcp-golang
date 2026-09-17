@@ -52,7 +52,7 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 
 落点依赖 go-sdk 的 session 模型:`NewStreamableHTTPHandler` 的 `getServer` 回调**仅在新 session 建立时(initialize)调用一次**(SDK `streamable.go` 行为,设计文档 `docs/plans/2026-07-28-mcp-tool-filter-design.md` 有核查),故每个 session 用 `newServerWithTools` 独立构建、按当时 token 算定的工具子集绑定。`ToolFilter == nil` 或返回 `nil` → 全量(向后兼容,默认);返回空切片 → 该 session 一个工具都看不到。
 
-`CustomToolFilter`(`config.go`)与 `ToolFilter` 同构(`func(ctx, token, all []CustomTool) []CustomTool`),独立裁剪**自定义工具**的可见性,二者互不影响:任一为 nil 时对应那一类全量。HTTPHandler 里两个 filter 各自判 nil(见下「透传 handler 与自定义工具的注册分流」)。
+`CustomToolFilter`(`config.go`)与 `ToolFilter` 同构(`func(ctx, token, all []CustomTool) []CustomTool`),独立裁剪**自定义工具**的可见性,二者互不影响:任一为 nil 时对应那一类全量。HTTPHandler 里两个 filter 各自判 nil(见下「透传 handler 与自定义工具的注册分流」)。同构的还有 `CustomPromptFilter`(`config.go`),独立裁剪**自定义 Prompt**的可见性。此外,`Config.Instructions` 可选配置 MCP Server 的全局系统指令,在 initialize 握手时传给客户端。
 
 ### context 注入流向
 
@@ -75,10 +75,11 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 
 - `registerGeneratedTools`(`ToolSpec` → `ts.handler(...)` 透传闭包,见上一节)。
 - `registerCustomTools`(`CustomTool` → 原样 `s.AddTool(ct.Tool, ct.Handler)`,无包装)。
+- `registerCustomPrompts`(`CustomPrompt` → 原样 `s.AddPrompt(cp.Prompt, cp.Handler)`,独立于 `prompts_register.go`)。
 
-二者都在 `newServerWithTools`(`server.go`)里被调用:`newServerWithTools(config, specs, customTools)` 同时接收生成工具与自定义工具的(可能已过滤的)子集,逐类注册。`HTTPHandler` 的 `getServer` 回调按 token 分别用 `visibleTools` / `visibleCustomTools`(两个同构纯函数,均「nil→全量,空切片→全空」)裁剪两类工具后再传入。
+三者都在 `newServerWithTools`(`server.go`)里被调用:`newServerWithTools(config, specs, customTools, customPrompts)` 同时接收生成工具、自定义工具与自定义 Prompt 的(可能已过滤的)子集,逐类注册。`HTTPHandler` 的 `getServer` 回调按 token 分别用 `visibleTools` / `visibleCustomTools` / `visibleCustomPrompts`(三个同构纯函数,均「nil→全量,空切片→全空」)裁剪各类资源后再传入。
 
-类型对齐约束:`ToolSpec` 的字段是生成器与运行时共享的契约(改它须同步 `gen` 的 `toolDef`、模板、根包类型);`CustomTool` **不参与代码生成**,消费方手写,与 `gen` 子包解耦,不受该约束影响。
+类型对齐约束:`ToolSpec` 的字段是生成器与运行时共享的契约(改它须同步 `gen` 的 `toolDef`、模板、根包类型);`CustomTool` 与 `CustomPrompt` **不参与代码生成**,消费方手写,与 `gen` 子包解耦,不受该约束影响。
 
 ## Testing conventions
 

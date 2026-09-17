@@ -12,6 +12,10 @@ import (
 type Config struct {
 	Name    string
 	Version string
+	// Instructions 是 MCP server 的全局指令/系统提示(System Instructions),
+	// 在客户端 initialize 握手时由 ServerOptions.Instructions 返回给客户端。
+	// 可选,空字符串表示不配置(向后兼容默认行为)。
+	Instructions string
 	// BackendURL 是回环后端的基地址(如 http://127.0.0.1:8080),tool 透传会拼上 /api/v1/* path。
 	BackendURL string
 	// BackendHandler 可选:进程内后端 handler(通常是消费方挂载 MCP 的同一个 gin engine)。
@@ -35,6 +39,12 @@ type Config struct {
 	// CustomToolFilter 可选:按 token 过滤自定义工具的可见性,语义同 ToolFilter。
 	// nil 时全量暴露(默认行为,向后兼容);与 ToolFilter 互不影响。
 	CustomToolFilter CustomToolFilter
+	// CustomPrompts 是行为自定的 Prompt 集合(Prompt 模板及 Handler):直接由调用方掌控。
+	// 与 ToolsSpec(生成工具)、CustomTools(自定义工具)独立注册,三者可并存。
+	CustomPrompts []CustomPrompt
+	// CustomPromptFilter 可选:按 token 过滤自定义 Prompt 的可见性,语义同 ToolFilter / CustomToolFilter。
+	// nil 时全量暴露(默认行为,向后兼容);与 ToolFilter / CustomToolFilter 互不影响。
+	CustomPromptFilter CustomPromptFilter
 	// ResponseHandler 处理后端 HTTP 响应:据响应体与状态码判定成功/失败,并给出回传给 LLM 的文本。
 	// nil 时用 DefaultResponseHandler(假设后端返回 {success,code,message,data} 统一响应)。
 	// 调用方可据此适配自有后端的响应结构。
@@ -71,6 +81,22 @@ type CustomTool struct {
 // 语义与 ToolFilter 一致:返回 nil = 全部可见(向后兼容,默认);返回空切片 = 全部不可见。
 // 仅裁剪 tools/list 的可见性,与 ToolFilter 互不影响。
 type CustomToolFilter func(ctx context.Context, user any, token string, all []CustomTool) []CustomTool
+
+// CustomPrompt 描述一个行为完全自定的对外 MCP Prompt 模板:消费方直接提供 go-sdk 的 Prompt 声明
+// 与 handler。适用于预设系统提示词、业务场景编排、故障排查指引等提示词模板场景。
+// Prompt 可声明参数(Arguments),LLM 客户端可在 prompts/get 时按需传参渲染。
+//
+// 自定义 Prompt 不引入业务鉴权(保持「MCP 层不做业务鉴权」约束):Handler 若需鉴权,
+// 由调用方在 Handler 内自行处理。
+type CustomPrompt struct {
+	Prompt  *mcpsdk.Prompt
+	Handler mcpsdk.PromptHandler
+}
+
+// CustomPromptFilter 由调用方实现:给定 token 与全量自定义 Prompt 表,返回该 token 可见的子集。
+// 语义与 ToolFilter / CustomToolFilter 一致:返回 nil = 全部可见(向后兼容,默认);返回空切片 = 全部不可见。
+// 仅裁剪 prompts/list 的可见性,与 ToolFilter / CustomToolFilter 互不影响。
+type CustomPromptFilter func(ctx context.Context, user any, token string, all []CustomPrompt) []CustomPrompt
 
 // ResponseHandler 由调用方实现:给定后端响应体(已读完)与 HTTP 状态码,判定本次调用成功与否,
 // 并返回回传给 LLM 的文本。ok=true 时库构造正常结果(textResult),ok=false 时构造 isError

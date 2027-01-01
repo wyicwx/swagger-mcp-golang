@@ -1,0 +1,23 @@
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Go build artifacts
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go test / tooling output
+*.out
+coverage.txt
+coverage.html
+
+# OS
+.DS_Store
+Thumbs.db

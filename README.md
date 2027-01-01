@@ -1,103 +1,117 @@
 # swagger-mcp-golang
 
-把 Swagger 2.0 文档一键转成 [MCP](https://modelcontextprotocol.io/) 工具,并以**透明网关**形式把 MCP 客户端(如 Claude)的调用透传到后端已有的 HTTP API。
+[![License: MITNC](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](LICENSE)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/wyicwx/swagger-mcp-golang)](go.mod)
+[![Go Reference](https://pkg.go.dev/badge/github.com/wyicwx/swagger-mcp-golang.svg)](https://pkg.go.dev/github.com/wyicwx/swagger-mcp-golang)
 
-核心理念:**不重写任何业务逻辑**。MCP 客户端携带的 API Key 经 `Authorization: Bearer <key>` 原样转发到后端 `/api/v1/*`,认证与 RBAC 完全由后端现有逻辑(`APIKeyAuth` + casbin)承担,MCP 层只做 token 透传与工具可见性裁剪,不做业务鉴权。
+**English** | [简体中文](README.zh-CN.md)
 
-## 它解决什么问题
+> Turn a Swagger 2.0 document into [MCP](https://modelcontextprotocol.io/) tools with one command, and expose your existing HTTP API to LLMs as a **transparent gateway**.
 
-后端已经有一套带认证/RBAC 的 REST API(有 swagger 文档)。现在希望让 LLM 通过 MCP 协议调用这些接口,但又不想:
+`swagger-mcp-golang` is a Go **library** (not a standalone binary) based on [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) that embeds an MCP server into your own gin process. It rewrites zero business logic: the API Key carried by the MCP client is forwarded verbatim as `Authorization: Bearer <key>` to the backend `/api/v1/*`, and authentication/RBAC is handled entirely by the backend's existing logic (`APIKeyAuth` + casbin). The MCP layer only passes the token through and trims tool visibility.
 
-- 手写一堆 MCP tool handler;
-- 在 MCP 层重新实现一遍鉴权与权限;
-- 维护「接口定义」与「swagger 文档」两份事实来源。
+## Table of Contents
 
-本库用 swagger 文档作为唯一事实来源,生成工具声明,并把真实调用委托回后端——LLM 看到的是 MCP 工具,后端看到的是它一直在处理的 HTTP 请求。
+- [Problem it Solves](#problem-it-solves)
+- [How it Works](#how-it-works)
+- [Features](#features)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [CLI Reference](#cli-reference)
+- [Configuration Reference](#configuration-reference)
+- [Tool Naming Rules](#tool-naming-rules)
+- [Body Params & Nested Structures](#body-params--nested-structures)
+- [Forward Logging & Observability](#forward-logging--observability)
+- [Design Decisions](#design-decisions)
+- [Project Layout](#project-layout)
+- [Testing](#testing)
+- [License](#license)
 
-## 工作原理
+## Problem it Solves
 
-### 1. 生成时(build-time)
+You already have a REST API with authentication and RBAC (and a swagger document). Now you want LLMs to call those endpoints over MCP, but you'd rather not:
+
+- Hand-write a pile of MCP tool handlers;
+- Re-implement authentication and permissions in the MCP layer;
+- Maintain two sources of truth — "endpoint definitions" and "the swagger document".
+
+This library uses the swagger document as the single source of truth to generate tool declarations, and delegates the actual calls back to the backend — the LLM sees MCP tools, the backend sees the HTTP requests it has always handled.
+
+## How it Works
+
+### 1. Build time
 
 ```
 swagger.json (Swagger 2.0) ──gen-mcp-tools──▶ generated.go
                                               var GeneratedTools = []ToolSpec{...}
 ```
 
-`gen-mcp-tools` 解析 swagger.json,按启发式规则为每个 `path × method` 生成一个 `ToolSpec`,产出带 `DO NOT EDIT` 头的 Go 字面量表。路径前缀默认 `/web/* → /api/v1/*`(可配置),使生成产物直接对齐后端 API 路由。
+`gen-mcp-tools` parses swagger.json and generates one `ToolSpec` per `path × method` using heuristic rules, producing a Go literal table with a `DO NOT EDIT` header. The path prefix defaults to `/web/* → /api/v1/*` (configurable) so the generated output lines up directly with the backend API routes.
 
-### 2. 运行时(runtime)
+### 2. Runtime
 
 ```
-MCP 客户端 (Claude 等)
+MCP client (desktop app, IDE plugin, agent, etc.)
    │  POST /mcp   Authorization: Bearer <apikey>
    ▼
 ┌──────────────────────────────────────────────────┐
 │  gin  /mcp   (http.Mount)                        │
 │    injectClientIP  ──▶  X-Real-IP                │
-│    requireToken    ──▶  校验 API Key,注入 ctx    │
+│    requireToken    ──▶  validate API key, inject │
 │    StreamableHTTPHandler                         │
-│      └ 按 token 裁剪可见工具                      │
-│        · 生成工具:ToolFilter                     │
-│        · 自定义工具:CustomToolFilter             │
-│      └ tool handler 二选一                       │
-│        · 生成工具 ──▶ forward(透传后端)         │
-│        · 自定义工具 ──▶ 调用方 Handler(本地)   │
+│      └ trim visible resources by token           │
+│        · generated tools: ToolFilter             │
+│        · custom tools:    CustomToolFilter       │
+│        · custom prompts: CustomPromptFilter      │
+│      └ tool handler, one of two                  │
+│        · generated tool ──▶ forward (to backend) │
+│        · custom tool    ──▶ caller's Handler     │
 └──────────────────────────────────────────────────┘
    │  <Method>  BackendURL + /api/v1/...
-   │  Authorization: Bearer <apikey>     (原样透传)
+   │  Authorization: Bearer <apikey>     (verbatim)
    │  X-Real-IP: <client ip>
    ▼
-   forward 两种执行路径(Config.BackendHandler 决定):
-     · nil   ──▶ httpClient.Do 网络回环(默认)
-     · 非 nil ──▶ ResponseRecorder + ServeHTTP 进程内直连(省 TCP loopback)
+   forward, two execution paths (decided by Config.BackendHandler):
+     · nil      ──▶ httpClient.Do network loopback (default)
+     · non-nil  ──▶ ResponseRecorder + ServeHTTP in-process (no TCP loopback)
    ▼
-后端现有 API (/api/v1/*)  ──  APIKeyAuth + Casbin RBAC
+Existing backend API (/api/v1/*)  ──  APIKeyAuth + Casbin RBAC
 ```
 
-后端返回统一响应 `{success, code, message, data}`:成功时把 `data` 作为文本回传给 LLM;失败时把 `message` 包成 `isError` 结果返回,让 LLM 自我纠正。
+The backend returns a unified response `{success, code, message, data}`: on success, `data` is returned to the LLM as text; on failure, `message` is wrapped in an `isError` result so the LLM can self-correct.
 
-## 核心特性
+## Features
 
-- **声明式生成** —— swagger 是唯一事实来源,产物稳定可复现(排序后渲染,两次生成字节级一致)。
-- **透明网关** —— tool handler 统一透传,鉴权/RBAC 全在后端,MCP 层零业务耦合。
-- **进程内转发可选** —— `BackendHandler` 非 nil 时,透传用 `ResponseRecorder` + `ServeHTTP` 直接调同进程 handler(通常是挂载 MCP 的同一个 gin engine),省掉 TCP loopback 往返;`nil` 时走默认 HTTP 网络回环(向后兼容)。鉴权约束不变。
-- **按 token 裁剪可见性** —— 每个 session 据当前 token 构建「只注册可见子集」的独立 server(裁剪 `tools/list`,真权限仍由后端 casbin 把关)。
-- **自定义工具** —— 除 swagger 生成的工具外,可注册行为完全自定的 tool(本地计算、调外部服务等),不经后端透传,handler 直接由调用方掌控。
-- **嵌套参数递归展开** —— body 的 object/array 嵌套结构递归生成 JSON Schema,深度上限兜底防自引用无限递归;`--raw-json-body` 可把 body 降级为 JSON 字符串入参,绕过后端严格校验。
-- **转发请求可观测** —— `ForwardLogger` 钩子在每次透传前打印完整请求快照(method/URL/headers/body),默认实现自动把 `Authorization` 脱敏。
-- **客户端 IP 透传** —— gin 解析的真实客户端 IP 经 `X-Real-IP` 透传到后端,供审计/风控。
-- **一刀切鉴权** —— 所有 HTTP 方法(含 initialize 握手、SSE、会话终止)都强制 Bearer token。
+- **Declarative generation** — swagger is the single source of truth; output is stable and reproducible (sorted before rendering, byte-identical across runs).
+- **Transparent gateway** — tool handlers forward uniformly; auth/RBAC stays in the backend with zero business coupling in the MCP layer.
+- **Optional in-process forwarding** — when `BackendHandler` is non-nil, forwarding uses `ResponseRecorder` + `ServeHTTP` to call a same-process handler directly (usually the very gin engine mounting MCP), skipping the TCP loopback round trip; `nil` uses the default HTTP network loopback (backward compatible). The auth constraint is unchanged.
+- **Per-token visibility trimming** — each session builds an independent server that registers only the visible subset (trimming `tools/list` / `prompts/list`; real permissions are still enforced by backend casbin).
+- **Custom tools** — in addition to swagger-generated tools, you can register fully custom tools (local computation, external services, etc.) that bypass backend forwarding with handlers you control.
+- **Custom prompts** — register MCP prompt templates (preset system prompts, business workflow orchestration, etc.) with per-token visibility trimming, independent of the tool system.
+- **Recursive expansion of nested params** — nested object/array body structures are expanded into JSON Schema with a depth cap to guard against self-referential infinite recursion; `--raw-json-body` downgrades the body to a JSON string argument to get around strict backend validation.
+- **Observable forwarding** — the `ForwardLogger` hook prints a full request snapshot (method/URL/headers/body) before each forward; the default implementation automatically masks `Authorization`.
+- **Client IP passthrough** — the real client IP resolved by gin is passed to the backend via `X-Real-IP` for auditing and risk control.
+- **Blanket authentication** — every HTTP method (including the initialize handshake, SSE, and session termination) requires a Bearer token.
 
-## 目录结构
+## Installation
 
-```
-.
-├── gen/                # 代码生成器(独立子包,不 import 运行时依赖)
-│   └── generator.go
-├── cli/                # gen-mcp-tools 子命令(挂到主项目 rootCmd)
-│   └── cli.go
-├── http/               # gin 挂载入口
-│   └── mount.go
-├── config.go           # Config / TokenValidator / ToolFilter / CustomTool / CustomToolFilter / ResponseHandler / ForwardLogger
-├── tools_register.go   # ToolSpec/ParamSpec 类型 + 注册与透传逻辑
-├── forward.go          # 回环透传到后端 /api/v1/*
-├── auth.go             # requireToken 一刀切鉴权 middleware
-├── clientip.go         # 客户端 IP 的 context 注入/读取
-├── server.go           # NewServer / HTTPHandler
-└── docs/plans/         # 设计与实现文档
+Requires Go 1.26+, gin, and [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) v1.7+.
+
+```bash
+go get github.com/wyicwx/swagger-mcp-golang
 ```
 
-## 快速开始
+## Quick Start
 
-本库被主项目 import 使用。集成分四步(后两步可选)。
+This library is imported by your main project. Integration has seven steps; the first two (generate and mount) are required, the rest are optional.
 
-### 1. 生成工具声明
+### 1. Generate tool declarations
 
-把 `gen-mcp-tools` 子命令挂到主项目的根命令(示例中根命令名为 `app`):
+Attach the `gen-mcp-tools` subcommand to your project's root command (named `app` in the example):
 
 ```go
 import (
-    mcpcli "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang/cli"
+    mcpcli "github.com/wyicwx/swagger-mcp-golang/cli"
 )
 
 func init() {
@@ -105,7 +119,7 @@ func init() {
 }
 ```
 
-运行生成:
+Run the generator:
 
 ```bash
 app gen-mcp-tools \
@@ -115,16 +129,16 @@ app gen-mcp-tools \
   --replace-prefix /api/v1
 ```
 
-产物 `generated.go` 暴露 `var GeneratedTools = []swaggerMcp.ToolSpec{...}`,供运行时引用。
+The output `generated.go` exposes `var GeneratedTools = []swaggerMcp.ToolSpec{...}` for the runtime to reference.
 
-### 2. 挂载 MCP 网关到 gin
+### 2. Mount the MCP gateway on gin
 
 ```go
 import (
     "context"
 
-    mcp    "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang"
-    mcphttp "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang/http"
+    mcp    "github.com/wyicwx/swagger-mcp-golang"
+    mcphttp "github.com/wyicwx/swagger-mcp-golang/http"
     "github.com/gin-gonic/gin"
 )
 
@@ -132,29 +146,29 @@ func main() {
     config := &mcp.Config{
         Name:       "myapp-mcp",
         Version:    "1.0.0",
-        BackendURL: "http://127.0.0.1:8080", // 回环后端基地址
-        ToolsSpec:  mcp.GeneratedTools,      // 由 gen-mcp-tools 生成
-        TokenValidator: func(ctx context.Context, token string) (any, error) {
-            user, err := myauth.VerifyAPIKey(token) // 校验 API Key,复用现有逻辑
-            return user, err // 返回的 user 注入 ctx,供 ToolFilter/CustomToolFilter 用作权限维度
+        BackendURL: "http://127.0.0.1:8080", // loopback backend base URL
+        ToolsSpec:  generated.GeneratedTools, // produced by gen-mcp-tools
+        TokenValidator: func(ctx context.Context, token string) (any, context.Context, error) {
+            user, err := myauth.VerifyAPIKey(token) // validate the API key, reusing existing logic
+            return user, ctx, err // the returned user is injected into ctx as a permission dimension for ToolFilter/CustomToolFilter
         },
     }
 
     r := gin.Default()
-    mcphttp.Mount(r, config) // 挂到 /mcp(POST/GET/DELETE)
+    mcphttp.Mount(r, config) // mounted at /mcp (POST/GET/DELETE)
     r.Run(":8080")
 }
 ```
 
-### (可选)进程内转发,省掉网络回环
+### 3. (Optional) In-process forwarding, skip the network loopback
 
-上面的配置走 HTTP 网络回环(进程内也要绕一次 TCP loopback)。若后端就是**同一个 gin 进程**,可把 `r` 直接作为 `BackendHandler` 传入,透传会用 `httptest.ResponseRecorder` + `ServeHTTP` 在进程内直接完成,不再发网络请求:
+The configuration above uses the HTTP network loopback (even in-process, it takes a TCP detour). If the backend is the **same gin process**, pass `r` directly as `BackendHandler`; forwarding then completes in-process via `httptest.ResponseRecorder` + `ServeHTTP` without a network request:
 
 ```go
 config := &mcp.Config{
     // ...
-    BackendURL:     "http://127.0.0.1:8080", // 进程内路径下仅用于拼 req.URL.Host,不实际连接
-    BackendHandler: r,                        // 同一个 gin engine,进程内直连
+    BackendURL:     "http://127.0.0.1:8080", // in in-process mode only used to build req.URL.Host, never connected to
+    BackendHandler: r,                        // the same gin engine, called in-process
 }
 
 r := gin.Default()
@@ -162,19 +176,20 @@ mcphttp.Mount(r, config)
 r.Run(":8080")
 ```
 
-`BackendHandler` 为 `nil` 时走默认网络回环(向后兼容)。两条路径共用同一个构造好的请求(含 `Authorization`/`Content-Type`/`X-Real-IP` 头),鉴权约束不变——进程内路径同样只带 Bearer token,业务鉴权仍由该 handler 内部的 `APIKeyAuth` + casbin 承担。
+When `BackendHandler` is `nil` the default network loopback is used (backward compatible). Both paths share the same constructed request (including the `Authorization`/`Content-Type`/`X-Real-IP` headers), and the auth constraint is unchanged — the in-process path also carries only the Bearer token, and business auth is still handled by that handler's internal `APIKeyAuth` + casbin.
 
-**客户端 IP 照常可用** —— 进程内调用不经网络监听,转发请求的 `RemoteAddr` 本为空,会导致 gin 的 `ClientIP()` 解析失败而取不到 IP。库已在进程内路径把 `RemoteAddr` 填为回环占位 `127.0.0.1:0`(gin 默认 `trustedProxies` 内的可信来源),使后端 `c.ClientIP()` 能正常信任并读取透传的 `X-Real-IP`,无需消费方额外处理。若你改过 gin 的 `SetTrustedProxies`(例如不再信任 `127.0.0.1`),需自行确保该回环地址仍在可信范围内,否则 `ClientIP()` 会退化为返回占位地址。
+**Client IP still works** — in-process calls bypass the network listener, so the forwarded request's `RemoteAddr` would be empty and gin's `ClientIP()` would fail to resolve an IP. The library already fills `RemoteAddr` with the loopback placeholder `127.0.0.1:0` (a trusted source under gin's default `trustedProxies`) on the in-process path, so the backend's `c.ClientIP()` can trust and read the forwarded `X-Real-IP` with no extra work on your side. If you have changed gin's `SetTrustedProxies` (e.g. no longer trusting `127.0.0.1`), make sure that loopback address is still trusted; otherwise `ClientIP()` degrades to returning the placeholder.
 
-> 注意:`BackendHandler` 通常是挂载 `/mcp` 的同一个 `r`,但**不要**把它设成会递归回 `/mcp` 的 handler——它应当只处理后端的 `/api/v1/*` 路由。`gin.Engine` 本身满足 `http.Handler` 接口,直接传入即可。
+> [!NOTE]
+> `BackendHandler` is usually the same `r` that mounts `/mcp`, but **do not** set it to a handler that recurses back into `/mcp` — it should only handle the backend's `/api/v1/*` routes. `gin.Engine` satisfies `http.Handler` and can be passed directly.
 
-### 3.(可选)按权限裁剪可见工具
+### 4. (Optional) Trim visible tools by permission
 
-`ToolFilter` 让你按当前 token 决定该 session 能看到哪些工具。仅影响 `tools/list` 的可见性,**真正的调用鉴权仍由后端 casbin 承担**。
+`ToolFilter` lets you decide which tools the session can see based on the current token. It only affects `tools/list` visibility — **real call authorization is still enforced by backend casbin**.
 
 ```go
 config.ToolFilter = func(ctx context.Context, user any, token string, all []mcp.ToolSpec) []mcp.ToolSpec {
-    allowed := allowedToolNames(user) // 据业务权限(可用 user 或 token)返回允许的工具名集合
+    allowed := allowedToolNames(user) // return the set of allowed tool names based on business permissions (user or token)
     var visible []mcp.ToolSpec
     for _, t := range all {
         if allowed.Has(t.Name) {
@@ -185,36 +200,35 @@ config.ToolFilter = func(ctx context.Context, user any, token string, all []mcp.
 }
 ```
 
-返回 `nil` 表示全部可见(默认,向后兼容);返回空切片表示全部不可见。
+Returning `nil` means everything is visible (default, backward compatible); returning an empty slice means nothing is visible.
 
-### 4.(可选)自定义后端响应处理
+### 5. (Optional) Custom backend response handling
 
-`ResponseHandler` 决定如何把后端 HTTP 响应转成回传给 LLM 的文本。默认实现 `DefaultResponseHandler` 假设后端返回 `{success, code, message, data}` 统一响应;若你的后端响应结构不同,传入自定义实现即可:
+`ResponseHandler` decides how to turn the backend HTTP response into text for the LLM. The default `DefaultResponseHandler` assumes the backend returns the unified `{success, code, message, data}` response; if your backend uses a different shape, provide your own:
 
 ```go
 config.ResponseHandler = func(ctx context.Context, body []byte, statusCode int) (string, bool) {
-    var r myapp.Response // 你的后端统一响应类型
+    var r myapp.Response // your backend's unified response type
     if err := json.Unmarshal(body, &r); err != nil {
-        return "解析响应失败", false
+        return "failed to parse response", false
     }
     if r.Errno != 0 {
-        return r.Errmsg, false // 失败文本,isError 结果
+        return r.Errmsg, false // failure text, isError result
     }
-    return string(r.Data), true // 成功文本,正常结果
+    return string(r.Data), true // success text, normal result
 }
 ```
 
-返回 `ok=true` 库构造正常结果,`ok=false` 构造 `isError` 结果(让 LLM 自我纠正,而非 protocol error)。不设置该字段时用 `DefaultResponseHandler`(向后兼容)。
+`ok=true` produces a normal result; `ok=false` produces an `isError` result (letting the LLM self-correct instead of hitting a protocol error). When unset, `DefaultResponseHandler` is used (backward compatible).
 
-### 5.(可选)注册自定义工具
+### 6. (Optional) Register custom tools
 
-除了由 swagger 生成的工具,你还可以注册行为完全自定的 tool——它们**不经后端透传**,handler 直接由你掌控。适用于本地计算、调用外部服务、多源聚合等不依赖后端 `/api/v1/*` 的场景。
+Besides swagger-generated tools, you can register fully custom tools — they **bypass backend forwarding** and the handler is entirely under your control. Use them for local computation, external service calls, multi-source aggregation, and anything else that doesn't depend on the backend `/api/v1/*`.
 
-`CustomTool` 持有 go-sdk 的原生 `*mcp.Tool` 与 `ToolHandler`,你可以完整控制工具声明(含 `InputSchema`/`OutputSchema`/`Title` 等)与返回结果:
+`CustomTool` holds go-sdk's native `*mcp.Tool` and `ToolHandler`, giving you full control over the tool declaration (`InputSchema`/`OutputSchema`/`Title`, etc.) and the result:
 
 ```go
 import (
-    mcp    "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang"
     mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -222,7 +236,7 @@ config.CustomTools = []mcp.CustomTool{
     {
         Tool: &mcpsdk.Tool{
             Name:        "now",
-            Description: "返回当前本地时间",
+            Description: "Return the current local time",
             InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
         },
         Handler: func(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
@@ -234,7 +248,7 @@ config.CustomTools = []mcp.CustomTool{
 }
 ```
 
-自定义工具与生成工具(`ToolsSpec`)独立注册,二者可并存。若需按 token 裁剪自定义工具的可见性,用与 `ToolFilter` 同构的 `CustomToolFilter`:
+Custom tools and generated tools (`ToolsSpec`) are registered independently and can coexist. To trim custom tool visibility by token, use `CustomToolFilter`, which is isomorphic to `ToolFilter`:
 
 ```go
 config.CustomToolFilter = func(ctx context.Context, user any, token string, all []mcp.CustomTool) []mcp.CustomTool {
@@ -249,99 +263,150 @@ config.CustomToolFilter = func(ctx context.Context, user any, token string, all 
 }
 ```
 
-`CustomToolFilter` 为 `nil` 时全部可见(默认,向后兼容),与 `ToolFilter` 互不影响。自定义工具保持「MCP 层不做业务鉴权」约束——若需鉴权,由 `Handler` 自行处理。
+When `CustomToolFilter` is `nil` everything is visible (default, backward compatible); it does not affect `ToolFilter`. Custom tools keep the "no business auth in the MCP layer" constraint — if you need auth, handle it inside `Handler` yourself.
 
-## CLI 参考
+### 7. (Optional) Register custom prompts
 
-`gen-mcp-tools` 子命令 flags:
+Besides tools, you can register MCP prompt templates — preset system prompts, business workflow orchestration, troubleshooting guides, and so on. `CustomPrompt` holds go-sdk's native `*mcpsdk.Prompt` and `PromptHandler`, and can declare arguments that clients supply on `prompts/get`:
 
-| Flag | 默认值 | 说明 |
+```go
+config.CustomPrompts = []mcp.CustomPrompt{
+    {
+        Prompt: &mcpsdk.Prompt{
+            Name:        "code-review",
+            Description: "Generate a code review prompt",
+            Arguments: []*mcpsdk.PromptArgument{
+                {Name: "language", Description: "Programming language", Required: true},
+            },
+        },
+        Handler: func(ctx context.Context, req *mcpsdk.GetPromptRequest) (*mcpsdk.GetPromptResult, error) {
+            lang := ""
+            if req.Params != nil { // arguments are supplied by the client on prompts/get
+                lang = req.Params.Arguments["language"]
+            }
+            return &mcpsdk.GetPromptResult{
+                Description: "Code review prompt",
+                Messages: []*mcpsdk.PromptMessage{
+                    {Role: "user", Content: &mcpsdk.TextContent{Text: "Please review the following code in " + lang + "..."}},
+                },
+            }, nil
+        },
+    },
+}
+```
+
+Isomorphic to `ToolFilter` / `CustomToolFilter`, `CustomPromptFilter` trims prompt visibility by token:
+
+```go
+config.CustomPromptFilter = func(ctx context.Context, user any, token string, all []mcp.CustomPrompt) []mcp.CustomPrompt {
+    return visiblePromptsFor(user, all) // nil = all visible; empty slice = none visible
+}
+```
+
+Additionally, `Config.Instructions` sets the MCP server's global system instructions, returned to the client during the initialize handshake.
+
+## CLI Reference
+
+`gen-mcp-tools` flags:
+
+| Flag | Default | Description |
 | --- | --- | --- |
-| `--swagger` | `internal/http/docs/swagger.json` | swagger 文档路径(Swagger 2.0) |
-| `--prefix` | `/web` | 待替换的 API 前缀 |
-| `--replace-prefix` | `/api/v1` | 替换后的 API 前缀(透传目标) |
-| `--output` | `internal/http/mcp/generated.go` | 产物输出路径 |
-| `--raw-json-body` | `false` | 将 body 参数降级为 JSON 字符串入参(对 LLM 隐藏结构,运行期 handler 自动还原)。详见下文「body 参数与嵌套结构」 |
+| `--swagger` | `internal/http/docs/swagger.json` | Path to the swagger document (Swagger 2.0) |
+| `--prefix` | `/web` | API prefix to be replaced |
+| `--replace-prefix` | `/api/v1` | Replacement API prefix (forwarding target) |
+| `--output` | `internal/http/mcp/generated.go` | Output path for the generated file |
+| `--raw-json-body` | `false` | Downgrade body params to a JSON string argument (hides the structure from the LLM; the runtime handler restores it automatically). See [Body Params & Nested Structures](#body-params--nested-structures) |
 
-## 配置参考
+## Configuration Reference
 
-`mcp.Config`:
+### `mcp.Config`
 
-| 字段 | 说明 |
+| Field | Description |
 | --- | --- |
-| `Name` / `Version` | MCP server 的实现名与版本(握手返回) |
-| `BackendURL` | 回环后端基地址(如 `http://127.0.0.1:8080`),透传会拼上 `/api/v1/*` path。进程内转发模式下仅用于拼 `req.URL.Host`,不实际连接 |
-| `BackendHandler` | 可选,进程内后端 handler(通常是同进程的 gin engine)。非 `nil` 时透传用 `ResponseRecorder` + `ServeHTTP` 直接调它,省掉 TCP loopback;`nil` 时走默认 HTTP 网络回环(向后兼容)。鉴权约束不变 |
-| `TokenValidator` | 校验客户端 Bearer token 的函数;返回 `(user, error)`,`error==nil` 表示通过。返回的 `user` 注入 ctx,供 `ToolFilter`/`CustomToolFilter` 用作权限维度。MCP 层**唯一**的鉴权动作 |
-| `ToolsSpec` | 对外暴露的 tool 声明表(通常即 `GeneratedTools`) |
-| `ToolFilter` | 可选,按 token 过滤可见工具。`nil` 时全量暴露 |
-| `CustomTools` | 可选,行为自定的 tool 集合(不经后端透传)。与 `ToolsSpec` 独立注册,可并存 |
-| `CustomToolFilter` | 可选,按 token 过滤自定义工具的可见性。`nil` 时全量暴露,与 `ToolFilter` 互不影响 |
-| `ResponseHandler` | 可选,把后端响应转成回传 LLM 的文本并判定成败。`nil` 时用 `DefaultResponseHandler` |
-| `ForwardLogger` | 可选,每次透传请求发出前回调 `ForwardRequestInfo`(method/URL/headers/body)以打印/埋点。`nil` 时静默。仅对生成工具生效(自定义工具不经 forward)。可用 `DefaultForwardLogger`(自动脱敏 token) |
+| `Name` / `Version` | MCP server implementation name and version (returned in the handshake) |
+| `Instructions` | Optional global system instructions for the MCP server, returned to the client during the initialize handshake |
+| `BackendURL` | Loopback backend base URL (e.g. `http://127.0.0.1:8080`); forwarding appends the `/api/v1/*` path. In in-process mode only used to build `req.URL.Host`, never connected to |
+| `BackendHandler` | Optional in-process backend handler (usually the same-process gin engine). When non-`nil`, forwarding calls it directly via `ResponseRecorder` + `ServeHTTP`, skipping the TCP loopback; `nil` uses the default HTTP network loopback (backward compatible). The auth constraint is unchanged |
+| `TokenValidator` | Validates the client's Bearer token; returns `(user, ctx, error)`, `error==nil` means pass. The returned `user` is injected into ctx as a permission dimension for `ToolFilter`/`CustomToolFilter`/`CustomPromptFilter`. The **only** auth action in the MCP layer |
+| `ToolsSpec` | The exposed tool declaration table (usually `GeneratedTools` from `gen-mcp-tools`) |
+| `ToolFilter` | Optional, filters visible tools by token. `nil` exposes everything |
+| `CustomTools` | Optional, fully custom tools that bypass backend forwarding. Registered independently of `ToolsSpec`; they can coexist |
+| `CustomToolFilter` | Optional, filters custom tool visibility by token. `nil` exposes everything; does not affect `ToolFilter` |
+| `CustomPrompts` | Optional, fully custom prompt templates. Registered independently of `ToolsSpec`/`CustomTools`; all three can coexist |
+| `CustomPromptFilter` | Optional, filters custom prompt visibility by token. `nil` exposes everything; does not affect `ToolFilter`/`CustomToolFilter` |
+| `ResponseHandler` | Optional, converts the backend response into text for the LLM and decides success/failure. `nil` uses `DefaultResponseHandler` |
+| `ForwardLogger` | Optional, called with a `ForwardRequestInfo` (method/URL/headers/body) before each forwarded request, for logging/metrics. `nil` is silent. Only applies to generated tools (custom tools are not forwarded). `DefaultForwardLogger` masks the token automatically |
 
-`ToolSpec` 字段:
+### `ToolSpec`
 
-| 字段 | 说明 |
+| Field | Description |
 | --- | --- |
-| `Name` | 工具名(生成器按 path+method 启发式推导) |
-| `Method` / `Path` | HTTP 方法与已映射路径(`/api/v1/*`,path 参数以 `{name}` 占位) |
-| `Desc` | 描述(合并 swagger summary + description) |
-| `Params` | 参数表,`In` 为 `path` / `query` / `body` |
+| `Name` | Tool name (derived heuristically by the generator from path + method) |
+| `Method` / `Path` | HTTP method and mapped path (`/api/v1/*`, path params as `{name}` placeholders) |
+| `Desc` | Description (swagger summary + description merged) |
+| `Params` | Parameter table, `In` is one of `path` / `query` / `body` |
 
-`ParamSpec` 字段(描述嵌套结构与降级标记):
+### `ParamSpec`
 
-| 字段 | 说明 |
+| Field | Description |
 | --- | --- |
-| `Name` / `In` / `Type` / `Desc` / `Required` | 参数名、位置(`path`/`query`/`body`)、JSON Schema 类型、描述、是否必填 |
-| `Properties` | 描述 object 的字段(`[]ParamSpec`,对齐 JSON Schema properties),仅 `Type=object` 时非空 |
-| `Items` | 描述 array 单个元素结构(`*ParamSpec`,对齐 JSON Schema items),仅 `Type=array` 时非空 |
-| `JSONString` | 标记该 body 参数为「JSON 字符串入参」:对 LLM 暴露 `type:string`,handler 自动 `json.Unmarshal` 还原结构。由 `--raw-json-body` 产生,详见下文 |
+| `Name` / `In` / `Type` / `Desc` / `Required` | Parameter name, location (`path`/`query`/`body`), JSON Schema type, description, required flag |
+| `Properties` | Describes an object's fields (`[]ParamSpec`, aligned with JSON Schema `properties`); non-empty only when `Type=object` |
+| `Items` | Describes a single array element (`*ParamSpec`, aligned with JSON Schema `items`); non-empty only when `Type=array` |
+| `JSONString` | Marks this body param as a "JSON string argument": exposed to the LLM as `type:string`, the handler restores the structure via `json.Unmarshal`. Produced by `--raw-json-body` |
 
-`CustomTool` 字段:
+### `CustomTool`
 
-| 字段 | 说明 |
+| Field | Description |
 | --- | --- |
-| `Tool` | go-sdk 原生 `*mcpsdk.Tool`(含 `Name`/`Description`/`InputSchema`/`OutputSchema` 等) |
-| `Handler` | go-sdk 原生 `mcpsdk.ToolHandler`,行为完全由调用方掌控,不经后端透传 |
+| `Tool` | go-sdk native `*mcpsdk.Tool` (`Name`/`Description`/`InputSchema`/`OutputSchema`, etc.) |
+| `Handler` | go-sdk native `mcpsdk.ToolHandler`, fully controlled by the caller, not forwarded to the backend |
 
-## 工具命名规则
+### `CustomPrompt`
 
-生成器据(已映射的)path + method 推导全局唯一的工具名 `<resource...>_<action>`:
+| Field | Description |
+| --- | --- |
+| `Prompt` | go-sdk native `*mcpsdk.Prompt` (`Name`/`Description`/`Arguments`, etc.) |
+| `Handler` | go-sdk native `mcpsdk.PromptHandler`, rendering logic fully controlled by the caller |
 
-| Swagger 路径 | Method | 生成名 | 说明 |
+## Tool Naming Rules
+
+The generator derives a globally unique tool name `<resource...>_<action>` from the (mapped) path + method:
+
+| Swagger path | Method | Generated name | Notes |
 | --- | --- | --- | --- |
-| `/web/products` | GET | `products_list` | 集合 → list |
+| `/web/products` | GET | `products_list` | Collection (last segment ends with `s`) → list |
 | `/web/products` | POST | `products_create` | |
-| `/web/products/{id}` | GET | `products_get` | 单资源(path 末段为 `{param}`) → get |
-| `/web/products/{id}` | DELETE | `products_delete` | |
-| `/web/products/import` | POST | `products_import` | 动作词末段(import/retry/download/send 等) |
-| `/web/users/{id}/keys` | GET | `users_keys_list` | 嵌套集合 → list |
+| `/web/products/{id}` | GET | `products_by_id_get` | Single resource → get; the `{param}` segment is kept as `by_<param>` |
+| `/web/products/{id}` | DELETE | `products_by_id_delete` | |
+| `/web/products/import` | POST | `products_import` | Action verb as last segment (import/retry/download/send, etc.) |
+| `/web/users/{id}/keys` | GET | `users_by_id_keys_list` | Nested collection → list |
 
-- HTTP method → CRUD 动作:`GET→get/list`、`POST→create`、`PUT/PATCH→update`、`DELETE→delete`。
-- GET 时按末段是否为 `{param}` 区分单资源(get)与集合(list)。
-- 重名会在生成时报错,保证全局唯一。
-- 连字符 `-` 转下划线,不归一化单复数(保唯一、保可读)。
+- HTTP method → CRUD action: `GET→get/list`, `POST→create`, `PUT/PATCH→update`, `DELETE→delete`.
+- For GET, a trailing `{param}` means a single resource (get), otherwise a collection (list); when the last segment is not a `{param}`, a trailing `s` decides (`products` → list, `profile` → get).
+- `{param}` segments are kept as `by_<param>` placeholders so `/a/{id}/b` and `/a/b` stay distinguishable (they would otherwise collide) while preserving the REST semantics of "locate a sub-resource by a field".
+- Duplicate names fail at generation time, guaranteeing global uniqueness.
+- Hyphens `-` become underscores; singular/plural forms are not normalized (for uniqueness and readability).
 
-## body 参数与嵌套结构
+## Body Params & Nested Structures
 
-生成器据 swagger 把请求体展开为结构化的 JSON Schema,运行期 handler 再把 LLM 传入的参数重新聚合成请求体透传给后端。
+The generator expands the request body from swagger into a structured JSON Schema, and the runtime handler reassembles the LLM-supplied arguments into a request body to forward to the backend.
 
-**嵌套结构递归展开** —— object 的字段递归展开进 `properties`,array 的元素结构放进 `items`(而非 `properties`——这是 JSON Schema 规范要求,array 元素结构必须走 items)。展开深度受 `maxBodySchemaDepth`(=3)上限兜底,越界降级为不透明 `object` 并在描述里标注「嵌套过深,已省略」;自引用结构(如 `ProductAttribute` 含 `array<ProductAttribute>`)在深层位置保留 `$ref` 由环检测截断,防无限递归。
+**Recursive expansion of nested structures** — an object's fields are expanded into `properties`, and an array's element structure goes into `items` (not `properties` — this is required by the JSON Schema spec; array element structures must use `items`). Expansion depth is capped by `maxBodySchemaDepth` (=3); beyond the cap the structure degrades to an opaque `object` annotated "nesting too deep, omitted" in the description. Self-referential structures (e.g. `ProductAttribute` containing `array<ProductAttribute>`) keep a `$ref` at deeper positions, truncated by cycle detection to prevent infinite recursion.
 
-**`--raw-json-body` 降级** —— 后端校验极严、结构化 schema 反而限制 LLM 发挥时,开启该 flag 把 body 参数降级为「JSON 字符串入参」:对 LLM 只暴露 `type:string`(配 `JSONString` 标记),让 LLM 直接传一段 JSON 文本,运行期 handler 经 `decodeBodyParam` 递归 `json.Unmarshal` 还原成真实结构后透传。
+**`--raw-json-body` downgrade** — when the backend validates extremely strictly and a structured schema constrains the LLM more than it helps, this flag downgrades body params to a "JSON string argument": the LLM sees only `type:string` (with the `JSONString` marker) and passes a raw JSON text, which the runtime handler restores to the real structure via recursive `json.Unmarshal` in `decodeBodyParam` before forwarding.
 
-- 降级判定按**字段结构复杂度**选择性触发(仅对非基础类型的 body 字段降级,保留简单字段的结构化入参),命中即降级为单个 `type:string + JSONString` 参数,不再递归展开。
-- 降级点可能出现在任意嵌套深度,`decodeBodyParam` 会沿 `properties`/`items` 一路下钻,把树里埋着的 JSONString 字符串值逐个还原;还原失败(非合法 JSON)时宽松回退为原值,交由后端校验,不在本层硬报错。
-- 整段 schema 无 properties 时,降级产物是单个名为 `body` 的整体参数,其还原值直接作为整个请求体(不再以参数名为 key 包一层,避免后端收到 `{"body":{...}}`)。
+- The downgrade triggers selectively based on **field structural complexity** (only non-primitive body fields are downgraded, keeping simple fields as structured input); once triggered, the field becomes a single `type:string + JSONString` param and is not expanded further.
+- A downgrade point can appear at any nesting depth; `decodeBodyParam` drills down along `properties`/`items` and restores each embedded JSONString value. If restoration fails (invalid JSON), the original value is passed through leniently for the backend to validate — no hard error at this layer.
+- When the schema has no properties at all, the downgrade produces a single `body` param whose restored value becomes the entire request body (not wrapped under a `body` key, so the backend doesn't receive `{"body":{...}}`).
 
-**跳过 formData 接口** —— 当前运行期只支持 JSON 透传,含 `multipart/formData` 参数(文件上传等)的接口会在生成时整条跳过,避免生成缺少文件入参的空壳 tool。
+**formData endpoints are skipped** — the runtime only supports JSON forwarding, so endpoints with `multipart/formData` params (file uploads, etc.) are skipped entirely at generation time, avoiding empty shell tools with no file input.
 
-**自由结构 object** —— `map[string]any` 这类无显式字段定义的自由 object,会渲染带 `additionalProperties: true` 的 schema,让 LLM 知道可传任意键(否则严格校验的客户端会把 `{"type":"object"}` 误读为只接受空对象)。
+**Free-form objects** — objects without explicit field definitions such as `map[string]any` render a schema with `additionalProperties: true` so the LLM knows arbitrary keys are allowed (otherwise strict clients misread `{"type":"object"}` as accepting only the empty object).
 
-## 转发日志与可观测
+## Forward Logging & Observability
 
-`ForwardLogger` 钩子在每次透传请求**发出前**回调,传入完整请求快照,供打印或埋点:
+The `ForwardLogger` hook is called **before** each forwarded request with a full request snapshot, for logging or metrics:
 
 ```go
 import "log"
@@ -351,33 +416,57 @@ config.ForwardLogger = func(ctx context.Context, info mcp.ForwardRequestInfo) {
 }
 ```
 
-`ForwardRequestInfo` 含 `Method`、`URL`(含 query)、`Headers`(含 `Authorization`/`Content-Type`/`X-Real-IP`)、`Body`(序列化后的请求体)。`nil` 时静默(默认,向后兼容)。仅对生成工具(走 `forward` 透传)生效——自定义工具不经 forward,不触发。
+`ForwardRequestInfo` contains `Method`, `URL` (with query), `Headers` (including `Authorization`/`Content-Type`/`X-Real-IP`), and `Body` (the serialized request body). `nil` is silent (default, backward compatible). Only applies to generated tools (forwarded via `forward`) — custom tools are not forwarded and do not trigger it.
 
-也可直接用开箱实现 `mcp.DefaultForwardLogger`,用标准 `log` 包单行打印完整请求,**并自动把 `Authorization` 脱敏为 `Bearer ***`** 防止明文 token 落日志:
+You can also use the built-in `mcp.DefaultForwardLogger`, which prints the full request on one line via the standard `log` package and **automatically masks `Authorization` as `Bearer ***`** to keep plaintext tokens out of your logs:
 
 ```go
 config.ForwardLogger = mcp.DefaultForwardLogger
-// 样例输出:
+// Sample output:
 // [mcp-forward] POST http://127.0.0.1:8080/api/v1/products?k=v Authorization=*** Content-Type=application/json X-Real-IP=203.0.113.7 body={"name":"Gadget"}
 ```
 
-## 设计决策
+## Design Decisions
 
-- **MCP 层不做业务鉴权** —— token 原样透传,后端 `APIKeyAuth` + casbin 是唯一权限事实来源。`ToolFilter` 只优化可见性(避免给 LLM 灌一堆无权调用的工具),不等于授权。
-- **生成器与运行时解耦** —— `gen` 子包不 import 运行时依赖,避免把 MCP SDK 拉进 build-time 工具链。产物是纯 Go 字面量,经 `gofmt` 格式化。
-- **每个 session 独立 server** —— `HTTPHandler` 的 `getServer` 回调据 token 裁剪可见子集后构建独立 server,隔离不同客户端的工具视图。
-- **权限维度可扩展** —— `TokenValidator` 返回的 `user` 注入 ctx,`ToolFilter`/`CustomToolFilter` 据此裁剪可见性(不止 token)。调用鉴权仍归后端 casbin,本层只优化可见性。
-- **嵌套按 JSON Schema 规范** —— array 元素结构走 `items`、object 字段走 `properties`,深度上限 + 环检测双保险;`--raw-json-body` 在结构化 schema 与后端严格校验间提供降级逃生通道。
-- **稳定产物** —— paths、methods、properties 全部排序后渲染,二次生成字节级一致,便于 code review 与 diff。
+- **No business auth in the MCP layer** — the token is passed through verbatim; backend `APIKeyAuth` + casbin is the single source of truth for permissions. `ToolFilter` only optimizes visibility (avoiding flooding the LLM with tools it can't call) and is not authorization.
+- **Generator decoupled from runtime** — the `gen` subpackage does not import runtime dependencies, keeping the MCP SDK out of the build-time toolchain. The output is a pure Go literal, formatted with `gofmt`.
+- **Independent server per session** — `HTTPHandler`'s `getServer` callback builds an independent server per session after trimming the visible subset, isolating tool views between clients.
+- **Extensible permission dimension** — the `user` returned by `TokenValidator` is injected into ctx, and `ToolFilter`/`CustomToolFilter`/`CustomPromptFilter` trim visibility based on it (not just the token). Call authorization stays with backend casbin; this layer only optimizes visibility.
+- **Nesting follows the JSON Schema spec** — array element structures use `items`, object fields use `properties`, with a depth cap and cycle detection as dual safeguards; `--raw-json-body` provides an escape hatch between structured schemas and strict backend validation.
+- **Stable output** — paths, methods, and properties are all sorted before rendering; regenerating yields byte-identical output, which keeps code review and diffs clean.
 
-## 测试
+## Project Layout
+
+```
+.
+├── gen/                # Code generator (standalone subpackage, imports no runtime deps)
+│   └── generator.go
+├── cli/                # gen-mcp-tools subcommand (attached to the host project's rootCmd)
+│   └── cli.go
+├── http/                # gin mount entry point
+│   └── mount.go
+├── config.go           # Config / TokenValidator / ToolFilter / CustomTool / CustomToolFilter / CustomPrompt / CustomPromptFilter / ResponseHandler / ForwardLogger
+├── tools_register.go   # ToolSpec/ParamSpec types + registration and forwarding logic
+├── prompts_register.go # CustomPrompt registration and visibility filtering
+├── forward.go          # Loopback forwarding to the backend /api/v1/*
+├── auth.go             # requireToken blanket-auth middleware
+├── clientip.go         # Client IP context injection/read
+├── server.go           # NewServer / HTTPHandler
+└── docs/plans/         # Design and implementation documents
+```
+
+## Testing
 
 ```bash
 go test ./...
 ```
 
-覆盖代码生成(命名规则、路径映射、body 展开、稳定性、重名检测)、透传逻辑、鉴权、工具可见性过滤与挂载入口。
+Covers code generation (naming rules, path mapping, body expansion, stability, duplicate detection), forwarding logic, auth, tool/prompt visibility filtering, and the mount entry point.
 
 ## License
 
-内部项目,版权归 hexwoo 所有。
+[MIT + No Capture License (MITNC-1.1)](LICENSE) — SPDX: `LicenseRef-MITNC-1.1`.
+
+MITNC is a **source-available** license, not an OSI-approved open-source license: its terms are essentially MIT, but it additionally **excludes** entities that "capture" the work (e.g. organizations that train general-purpose/foundation AI models on publicly available third-party works while withholding equivalent capabilities from the public). Excluded parties receive no license to this repository. See [LICENSE](LICENSE) for the full terms.
+
+Copyright © 2026 wyicwx.

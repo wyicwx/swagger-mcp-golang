@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	mcp "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang"
+	mcp "github.com/wyicwx/swagger-mcp-golang"
 	"github.com/gin-gonic/gin"
 )
 

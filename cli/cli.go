@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"os"
 
-	"git.nas.hexwoo.com/hexwoo/swagger-mcp-golang/gen"
+	"github.com/wyicwx/swagger-mcp-golang/gen"
 
 	"github.com/spf13/cobra"
 )

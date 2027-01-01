@@ -295,7 +295,7 @@ func TestHTTPHandler_CustomPromptVisibility(t *testing.T) {
 		return out
 	})
 
-	alwaysOK := func(_ context.Context, _ string) (any, error) { return nil, nil }
+	alwaysOK := func(ctx context.Context, _ string) (any, context.Context, error) { return nil, ctx, nil }
 	cfg := &Config{
 		Name:               "test-prompts-http",
 		Version:            "1.0",
@@ -351,7 +351,7 @@ func TestHTTPHandler_CustomPromptVisibility(t *testing.T) {
 
 // TestAllFeaturesCoexist 验证 Instructions、生成工具、自定义工具、自定义 Prompt 在同一会话中共存、互不干扰。
 func TestAllFeaturesCoexist(t *testing.T) {
-	alwaysOK := func(_ context.Context, _ string) (any, error) { return nil, nil }
+	alwaysOK := func(ctx context.Context, _ string) (any, context.Context, error) { return nil, ctx, nil }
 	cfg := &Config{
 		Name:           "test-coexist",
 		Version:        "1.0",

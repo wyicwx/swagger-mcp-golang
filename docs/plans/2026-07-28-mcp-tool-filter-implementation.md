@@ -1,6 +1,6 @@
 # MCP 工具可见性过滤 Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+> **For AI coding agents:** Implement this plan task-by-task in order.
 
 **Goal:** 让 MCP 网关支持按客户端 Bearer token 裁剪 `tools/list` 可见工具集(per-session 隔离),真权限仍由后端 casbin 兜底。
 
@@ -153,7 +153,6 @@ feat(mcp): 加 ToolFilter 钩子与 visibleTools 过滤纯函数
 (由调用方实现),并抽出 visibleTools 纯函数承载 nil/空/子集语义。
 nil 时行为与现状完全一致(向后兼容)。
 
-Co-Authored-By: Claude <noreply@anthropic.com>
 EOF
 )"
 ```
@@ -204,7 +203,6 @@ refactor(mcp): 抽 newServerWithTools 复用 server 构建+注册逻辑
 为下一步 HTTPHandler 按 token 构建不同工具子集的 server 做准备。
 NewServer 行为不变(注册全部 ToolsSpec),纯重构。
 
-Co-Authored-By: Claude <noreply@anthropic.com>
 EOF
 )"
 ```
@@ -380,7 +378,6 @@ getServer 回调在新 session 建立时调用 ToolFilter,据 token 过滤出
 可见子集并构建独立 server。不同客户端看到不同工具;被藏工具在该
 session 既不可见也不可调用。ToolFilter==nil 时行为不变(向后兼容)。
 
-Co-Authored-By: Claude <noreply@anthropic.com>
 EOF
 )"
 ```

@@ -1,10 +1,10 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to AI coding agents when working with code in this repository.
 
 ## What this is
 
-`swagger-mcp-golang` 是一个 Go **库**(非独立可执行程序,仓库内没有 `main` 包),模块路径 `git.nas.hexwoo.com/hexwoo/swagger-mcp-golang`,根包名 `mcp`。它把 `modelcontextprotocol/go-sdk` 的 MCP server 嵌成一个**透明网关**:消费方项目在自己的 gin 进程里挂载后,MCP 客户端的工具调用会被原样回环转发到本进程的 `/api/v1/*` HTTP 接口,并以客户端传入的 Bearer token(API Key)作为凭据。
+`swagger-mcp-golang` 是一个 Go **库**(非独立可执行程序,仓库内没有 `main` 包),模块路径 `github.com/wyicwx/swagger-mcp-golang`,根包名 `mcp`。它把 `modelcontextprotocol/go-sdk` 的 MCP server 嵌成一个**透明网关**:消费方项目在自己的 gin 进程里挂载后,MCP 客户端的工具调用会被原样回环转发到本进程的 `/api/v1/*` HTTP 接口,并以客户端传入的 Bearer token(API Key)作为凭据。
 
 代码注释普遍用中文,改动请沿用同样风格。
 
@@ -33,7 +33,7 @@ Go 版本见 `go.mod`(`go 1.26.5`)。无 Makefile、无 linter 配置。
 
 ### 包边界(刻意为之,勿破)
 
-- **`gen` 故意不 import 根 `mcp` 包**——避免把运行时依赖拉进构建期工具。生成器用内部 `toolDef`/`paramDef` 类型,产物通过模块路径 `swaggerMcp "git.nas.hexwoo.com/hexwoo/swagger-mcp-golang"` 引用 `ToolSpec`/`ParamSpec`。若要改 `ToolSpec` 字段,必须**同时**改 `gen` 的 `toolDef`、模板(`generator.go` 末尾 `toolsTemplateText`)与根包类型,三者保持对齐。
+- **`gen` 故意不 import 根 `mcp` 包**——避免把运行时依赖拉进构建期工具。生成器用内部 `toolDef`/`paramDef` 类型,产物通过模块路径 `swaggerMcp "github.com/wyicwx/swagger-mcp-golang"` 引用 `ToolSpec`/`ParamSpec`。若要改 `ToolSpec` 字段,必须**同时**改 `gen` 的 `toolDef`、模板(`generator.go` 末尾 `toolsTemplateText`)与根包类型,三者保持对齐。
 - **`cli` 自包含**:`PersistentPreRunE` 返回 nil 以覆盖消费方 rootCmd 的 `app.Setup`,命令不依赖运行时配置/基础设施。
 - **`http` 是挂载层**:`Mount(r *gin.Engine, config)` 注册 `/mcp`,用 `Any` 覆盖 POST/GET(SSE)/DELETE。
 

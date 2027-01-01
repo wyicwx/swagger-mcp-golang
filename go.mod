@@ -1,4 +1,4 @@
-module git.nas.hexwoo.com/hexwoo/swagger-mcp-golang
+module github.com/wyicwx/swagger-mcp-golang
 
 go 1.26.5
 
